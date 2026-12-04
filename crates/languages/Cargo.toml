@@ -1,0 +1,13 @@
+[package]
+name = "mozhi-languages"
+description = "Language registry and the 12 learning directions."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mozhi-core.workspace = true
+serde.workspace = true
+sqlx.workspace = true

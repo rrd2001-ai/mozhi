@@ -1,0 +1,992 @@
+openapi: 3.1.0
+info:
+  title: Mozhi API
+  version: 0.1.0
+  description: |
+    Shared backend contract for the Flutter and Next.js clients.
+
+    * All endpoints are under `/api/v1`. Breaking changes ship as `/api/v2`.
+    * Authenticated endpoints take `Authorization: Bearer <access_token>`.
+    * Timestamps are RFC 3339 in UTC. Ids are UUIDs. Language codes are
+      `en | hi | ta | te`.
+    * Errors always use the `Error` schema; clients switch on `error.code`.
+    * Endpoints marked `x-status: planned` are part of the contract but not
+      yet implemented (see docs/implementation-plan.md for their phase).
+
+    Client code generation: `openapi-generator` (Dart for Flutter) and
+    `openapi-typescript` (Next.js).
+servers:
+  - url: http://localhost:8080
+
+tags:
+  - name: auth
+  - name: profile
+  - name: languages
+  - name: learning-paths
+  - name: lessons
+  - name: practice
+  - name: conversations
+  - name: progress
+  - name: assessments
+  - name: privacy
+
+security:
+  - bearer: []
+
+paths:
+  /health:
+    get:
+      tags: [languages]
+      security: []
+      summary: Liveness
+      responses:
+        "200": { description: OK }
+
+  /ready:
+    get:
+      tags: [languages]
+      security: []
+      summary: Readiness (database only; AI providers are not a readiness dependency)
+      responses:
+        "200": { description: Ready }
+        "503": { description: Database unavailable }
+
+  # ----------------------------------------------------------------- auth
+  /api/v1/auth/register:
+    post:
+      tags: [auth]
+      security: []
+      summary: Create an account
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RegisterRequest" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthResponse" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/Validation" }
+
+  /api/v1/auth/login:
+    post:
+      tags: [auth]
+      security: []
+      summary: Log in with email and password
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LoginRequest" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthResponse" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/LimitExceeded" }
+
+  /api/v1/auth/refresh:
+    post:
+      tags: [auth]
+      security: []
+      summary: Rotate a refresh token
+      description: |
+        Returns a new access token and a new refresh token. The presented
+        token becomes invalid. Presenting an already-rotated token revokes
+        every token in its family (all sessions started from that login).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RefreshRequest" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TokenPair" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/auth/logout:
+    post:
+      tags: [auth]
+      security: []
+      summary: Revoke the refresh-token family for this device
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RefreshRequest" }
+      responses:
+        "204": { description: Logged out }
+
+  /api/v1/auth/oauth/{provider}:
+    post:
+      tags: [auth]
+      x-status: planned
+      security: []
+      summary: Sign in with Google or Apple (ID token exchange)
+      parameters:
+        - { name: provider, in: path, required: true, schema: { type: string, enum: [google, apple] } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id_token]
+              properties:
+                id_token: { type: string }
+                familiar_language: { $ref: "#/components/schemas/LanguageCode" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthResponse" }
+
+  # -------------------------------------------------------------- profile
+  /api/v1/me:
+    get:
+      tags: [profile]
+      summary: Current user, preferences and learning paths
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MeResponse" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    patch:
+      tags: [profile]
+      x-status: planned
+      summary: Update display name and preferences
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PreferencesUpdate" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MeResponse" }
+    delete:
+      tags: [privacy]
+      summary: Request account deletion
+      description: |
+        Revokes all sessions immediately and schedules erasure of all learner
+        data after the grace period.
+      responses:
+        "202": { description: Deletion scheduled }
+
+  /api/v1/me/export:
+    post:
+      tags: [privacy]
+      x-status: planned
+      summary: Request a data export (JSON archive, delivered asynchronously)
+      responses:
+        "202": { description: Export requested }
+
+  /api/v1/me/conversations:
+    delete:
+      tags: [privacy]
+      x-status: planned
+      summary: Delete all conversation history (and recordings)
+      responses:
+        "202": { description: Deletion scheduled }
+
+  # ------------------------------------------------------------ languages
+  /api/v1/languages:
+    get:
+      tags: [languages]
+      security: []
+      summary: Supported languages and all 12 learning directions
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LanguagesResponse" }
+
+  # ------------------------------------------------------- learning paths
+  /api/v1/learning-paths:
+    get:
+      tags: [learning-paths]
+      summary: The caller's learning paths (non-archived)
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/LearningPath" }
+    post:
+      tags: [learning-paths]
+      summary: Start learning a direction; becomes the active path
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NewLearningPath" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LearningPath" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/Validation" }
+
+  /api/v1/learning-paths/{id}:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    get:
+      tags: [learning-paths]
+      summary: One learning path
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LearningPath" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [learning-paths]
+      summary: Change teaching language, daily goal or status
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LearningPathUpdate" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LearningPath" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/learning-paths/{id}/activate:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    post:
+      tags: [learning-paths]
+      summary: Switch the active learning path
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LearningPath" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/learning-paths/{id}/course:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    get:
+      tags: [lessons]
+      x-status: planned
+      summary: Course map for this path (levels, units, lessons with lock/progress state)
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CourseMap" }
+
+  # -------------------------------------------------------------- lessons
+  /api/v1/lessons/{id}:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+      - name: learning_path_id
+        in: query
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [lessons]
+      summary: A lesson rendered for one of the caller's paths
+      description: |
+        Instructional text is in the path's teaching language (falling back
+        to the target language for immersion; `teaching_language` says which
+        was used). `source_expression` gives the concept in the source
+        language. Answer keys are never included.
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LessonView" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/lesson-sessions:
+    post:
+      tags: [lessons]
+      x-status: planned
+      summary: Start a lesson session (groups attempts; completion awards lesson XP)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [learning_path_id, lesson_id]
+              properties:
+                learning_path_id: { type: string, format: uuid }
+                lesson_id: { type: string, format: uuid }
+      responses:
+        "201": { description: Created }
+
+  /api/v1/lesson-sessions/{id}/complete:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    post:
+      tags: [lessons]
+      x-status: planned
+      summary: Complete a lesson session; updates lesson_progress, streak and XP
+      responses:
+        "200": { description: OK }
+
+  /api/v1/attempts:
+    post:
+      tags: [practice]
+      summary: Submit an answer (graded on the server)
+      description: |
+        Idempotent on `client_attempt_id`: resubmitting returns the original
+        result with `replayed: true` and awards no extra XP. Clients queue
+        attempts offline and replay them in order.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SubmitAttempt" }
+      responses:
+        "200":
+          description: Graded
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AttemptResult" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/Validation" }
+
+  /api/v1/vocabulary/review:
+    get:
+      tags: [practice]
+      x-status: planned
+      summary: Spaced-repetition queue of due items for a path
+      parameters:
+        - { name: learning_path_id, in: query, required: true, schema: { type: string, format: uuid } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+      responses:
+        "200": { description: OK }
+
+  # -------------------------------------------------------- conversations
+  /api/v1/scenarios:
+    get:
+      tags: [conversations]
+      x-status: planned
+      summary: Conversation scenarios suitable for a path's band
+      parameters:
+        - { name: learning_path_id, in: query, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: OK }
+
+  /api/v1/conversations:
+    post:
+      tags: [conversations]
+      summary: Start an AI conversation session
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/StartConversation" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ConversationSession" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/Validation" }
+    get:
+      tags: [conversations]
+      x-status: planned
+      summary: Conversation history (paginated)
+      responses:
+        "200": { description: OK }
+
+  /api/v1/conversations/{id}/messages:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    post:
+      tags: [conversations]
+      summary: Send a learner message and receive the tutor's turn
+      description: Non-streaming transport; same semantics as the WebSocket.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: { type: string, minLength: 1, maxLength: 1000 }
+      responses:
+        "200":
+          description: Tutor turn
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TurnResponse" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/LimitExceeded" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /api/v1/conversations/{id}/end:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    post:
+      tags: [conversations]
+      summary: End a session; a summary is generated asynchronously
+      responses:
+        "204": { description: Ended }
+
+  /api/v1/conversations/{id}/explain:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    post:
+      tags: [conversations]
+      x-status: planned
+      summary: Re-explain a correction in a chosen language ("explain in Tamil")
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [message_id, language]
+              properties:
+                message_id: { type: string, format: uuid }
+                correction_index: { type: integer, minimum: 0, default: 0 }
+                language: { $ref: "#/components/schemas/LanguageCode" }
+      responses:
+        "200": { description: OK }
+
+  /api/v1/conversations/{id}/stream:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    get:
+      tags: [conversations]
+      security: []
+      summary: WebSocket transport for a conversation
+      description: |
+        Upgrade to WebSocket. Frames are JSON text messages.
+
+        1. Client must send `{"type":"auth","access_token":"..."}` within 10 s
+           (tokens are not accepted in the URL so they never reach logs).
+        2. Server replies `{"type":"ready"}`.
+        3. Client sends `{"type":"message","text":"..."}`; server replies
+           `{"type":"turn", ...TurnResponse}`.
+        4. Errors: `{"type":"error","code":"<Error.code>","message":"..."}`.
+        5. `{"type":"ping"}` → `{"type":"pong"}`.
+
+        Planned: `{"type":"delta","text":"..."}` frames for token streaming,
+        and binary audio frames for voice (Phase 4).
+      responses:
+        "101": { description: Switching protocols }
+
+  # ------------------------------------------------------------- progress
+  /api/v1/progress:
+    get:
+      tags: [progress]
+      summary: Skill estimates, next recommended activity and XP for a path
+      parameters:
+        - { name: learning_path_id, in: query, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ProgressResponse" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/gamification:
+    get:
+      tags: [progress]
+      summary: XP and streak for the caller
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/XpSummary" }
+
+  /api/v1/leaderboard:
+    get:
+      tags: [progress]
+      x-status: planned
+      summary: The caller's weekly league cohort
+      responses:
+        "200": { description: OK }
+
+  # ---------------------------------------------------------- assessments
+  /api/v1/assessments:
+    post:
+      tags: [assessments]
+      x-status: planned
+      summary: Start a placement or periodic assessment
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [learning_path_id, kind]
+              properties:
+                learning_path_id: { type: string, format: uuid }
+                kind: { type: string, enum: [placement, periodic] }
+      responses:
+        "201": { description: Created; returns the first item }
+
+  /api/v1/assessments/{id}/responses:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    post:
+      tags: [assessments]
+      x-status: planned
+      summary: Answer the current item; returns the next item or the per-skill result
+      responses:
+        "200": { description: OK }
+
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+
+  responses:
+    Validation:
+      description: Invalid input
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unauthorized:
+      description: Missing or invalid credentials
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotFound:
+      description: Not found, or not owned by the caller
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Conflict:
+      description: Conflicts with current state
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    LimitExceeded:
+      description: Rate or plan usage limit reached
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unavailable:
+      description: A dependency (e.g. the AI provider) is unavailable; lessons still work
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              enum: [validation_failed, not_found, conflict, unauthorized, forbidden,
+                     limit_exceeded, dependency_unavailable, internal_error]
+            message: { type: string }
+
+    LanguageCode:
+      type: string
+      enum: [en, hi, ta, te]
+
+    Band:
+      type: string
+      enum: [A1, A2, B1, B2, C1, C2]
+      description: Teaching band (selects familiar-language support). Not a certificate.
+
+    Skill:
+      type: string
+      enum: [speaking, listening, reading, writing, vocabulary, grammar, pronunciation]
+
+    Direction:
+      type: object
+      required: [source, target]
+      description: Learn `target` through `source`. `source` must differ from `target`.
+      properties:
+        source: { $ref: "#/components/schemas/LanguageCode" }
+        target: { $ref: "#/components/schemas/LanguageCode" }
+
+    RegisterRequest:
+      type: object
+      required: [email, password, display_name]
+      properties:
+        email: { type: string, format: email, maxLength: 254 }
+        password: { type: string, minLength: 10, maxLength: 128 }
+        display_name: { type: string, minLength: 1, maxLength: 80 }
+        familiar_language: { $ref: "#/components/schemas/LanguageCode" }
+        interface_language: { $ref: "#/components/schemas/LanguageCode" }
+        timezone: { type: string, description: "IANA name, default Asia/Kolkata", example: Asia/Kolkata }
+        device_label: { type: string, maxLength: 80 }
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string }
+        device_label: { type: string, maxLength: 80 }
+
+    RefreshRequest:
+      type: object
+      required: [refresh_token]
+      properties:
+        refresh_token: { type: string }
+
+    TokenPair:
+      type: object
+      required: [access_token, token_type, expires_in, refresh_token, refresh_expires_at]
+      properties:
+        access_token: { type: string }
+        token_type: { type: string, const: Bearer }
+        expires_in: { type: integer, description: Seconds }
+        refresh_token: { type: string }
+        refresh_expires_at: { type: string, format: date-time }
+
+    User:
+      type: object
+      required: [id, email, display_name, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string, format: email }
+        display_name: { type: string }
+        created_at: { type: string, format: date-time }
+
+    AuthResponse:
+      type: object
+      required: [user, tokens]
+      properties:
+        user: { $ref: "#/components/schemas/User" }
+        tokens: { $ref: "#/components/schemas/TokenPair" }
+
+    Preferences:
+      type: object
+      properties:
+        interface_language: { $ref: "#/components/schemas/LanguageCode" }
+        familiar_language: { oneOf: [{ $ref: "#/components/schemas/LanguageCode" }, { type: "null" }] }
+        active_learning_path_id: { type: [string, "null"], format: uuid }
+        timezone: { type: string }
+        show_transliteration: { type: boolean }
+        store_voice_recordings: { type: boolean }
+        allow_training_use: { type: boolean }
+
+    PreferencesUpdate:
+      type: object
+      properties:
+        display_name: { type: string, minLength: 1, maxLength: 80 }
+        interface_language: { $ref: "#/components/schemas/LanguageCode" }
+        timezone: { type: string }
+        show_transliteration: { type: boolean }
+        store_voice_recordings: { type: boolean }
+        allow_training_use: { type: boolean }
+        conversation_retention_days: { type: [integer, "null"], minimum: 1 }
+
+    MeResponse:
+      type: object
+      required: [user, preferences, learning_paths]
+      properties:
+        user: { $ref: "#/components/schemas/User" }
+        preferences: { $ref: "#/components/schemas/Preferences" }
+        learning_paths:
+          type: array
+          items: { $ref: "#/components/schemas/LearningPath" }
+
+    Language:
+      type: object
+      required: [code, english_name, native_name, script]
+      properties:
+        code: { $ref: "#/components/schemas/LanguageCode" }
+        english_name: { type: string, example: Tamil }
+        native_name: { type: string, example: தமிழ் }
+        script: { type: string, description: ISO 15924, example: Taml }
+
+    DirectionInfo:
+      type: object
+      required: [source, target, content_available]
+      properties:
+        source: { $ref: "#/components/schemas/LanguageCode" }
+        target: { $ref: "#/components/schemas/LanguageCode" }
+        content_available:
+          type: boolean
+          description: Published lessons exist with instructions in the source language.
+
+    LanguagesResponse:
+      type: object
+      required: [languages, directions]
+      properties:
+        languages:
+          type: array
+          items: { $ref: "#/components/schemas/Language" }
+        directions:
+          type: array
+          minItems: 12
+          items: { $ref: "#/components/schemas/DirectionInfo" }
+
+    NewLearningPath:
+      type: object
+      required: [direction]
+      properties:
+        direction: { $ref: "#/components/schemas/Direction" }
+        teaching_language:
+          $ref: "#/components/schemas/LanguageCode"
+          description: Defaults to the source language.
+        daily_goal_minutes: { type: integer, minimum: 5, maximum: 120, default: 10 }
+        goals:
+          type: array
+          maxItems: 8
+          items: { type: string, maxLength: 40, example: workplace }
+
+    LearningPathUpdate:
+      type: object
+      properties:
+        teaching_language: { $ref: "#/components/schemas/LanguageCode" }
+        daily_goal_minutes: { type: integer, minimum: 5, maximum: 120 }
+        status: { type: string, enum: [active, paused, archived] }
+
+    LearningPath:
+      type: object
+      required: [id, user_id, source_language, target_language, teaching_language,
+                 proficiency_band, learning_mode, daily_goal_minutes, goals,
+                 placement_status, status, is_active, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        user_id: { type: string, format: uuid }
+        source_language: { $ref: "#/components/schemas/LanguageCode" }
+        target_language: { $ref: "#/components/schemas/LanguageCode" }
+        teaching_language: { $ref: "#/components/schemas/LanguageCode" }
+        proficiency_band: { $ref: "#/components/schemas/Band" }
+        learning_mode: { type: string, enum: [adaptive_hybrid, immersion, guided] }
+        daily_goal_minutes: { type: integer }
+        goals: { type: array, items: { type: string } }
+        placement_status: { type: string, enum: [pending, skipped, completed] }
+        status: { type: string, enum: [active, paused, archived] }
+        is_active: { type: boolean }
+        created_at: { type: string, format: date-time }
+
+    CourseMap:
+      type: object
+      description: Planned (Phase 2).
+
+    ExerciseKind:
+      type: string
+      enum: [introduce_word, multiple_choice, translate_to_target, translate_to_source,
+             match_pairs, reorder_words, fill_blank, listen_select, listen_type,
+             speak_phrase, free_write, ai_dialogue]
+
+    ExerciseView:
+      type: object
+      required: [id, position, kind, skill, instruction, hints, prompt]
+      properties:
+        id: { type: string, format: uuid }
+        position: { type: integer }
+        kind: { $ref: "#/components/schemas/ExerciseKind" }
+        skill: { $ref: "#/components/schemas/Skill" }
+        instruction: { type: string, description: In the teaching language }
+        hints: { type: array, items: { type: string } }
+        prompt:
+          type: object
+          description: |
+            Kind-specific, answer keys removed. multiple_choice: {options[]};
+            match_pairs: {left[], right[]} (client shuffles); reorder_words: {tokens[]}.
+        source_expression:
+          type: [string, "null"]
+          description: The concept in the learner's source language
+
+    LessonView:
+      type: object
+      required: [id, kind, estimated_minutes, title, teaching_language, exercises]
+      properties:
+        id: { type: string, format: uuid }
+        kind: { type: string, enum: [core, conversation, review, checkpoint] }
+        estimated_minutes: { type: integer }
+        title: { type: string }
+        explanation_md: { type: [string, "null"] }
+        teaching_language: { $ref: "#/components/schemas/LanguageCode" }
+        exercises:
+          type: array
+          items: { $ref: "#/components/schemas/ExerciseView" }
+
+    SubmitAttempt:
+      type: object
+      required: [learning_path_id, exercise_id, client_attempt_id, response]
+      properties:
+        learning_path_id: { type: string, format: uuid }
+        exercise_id: { type: string, format: uuid }
+        lesson_session_id: { type: [string, "null"], format: uuid }
+        client_attempt_id: { type: string, format: uuid }
+        response:
+          type: object
+          description: |
+            multiple_choice/listen_select: {choice_index}; translate_*/listen_type/fill_blank: {text};
+            reorder_words: {tokens[]}; match_pairs: {pairs[[a,b]]}. Max 8 KiB.
+        duration_ms: { type: integer, minimum: 0 }
+        answered_at:
+          type: string
+          format: date-time
+          description: Client time; clamped to [now - 30 days, now]
+
+    AttemptResult:
+      type: object
+      required: [attempt_id, is_correct, score, xp_awarded, replayed]
+      properties:
+        attempt_id: { type: string, format: uuid }
+        is_correct: { type: boolean }
+        score: { type: number, minimum: 0, maximum: 1 }
+        expected: { type: [string, "null"], description: Canonical answer when wrong }
+        xp_awarded: { type: integer }
+        replayed: { type: boolean }
+
+    ConversationMode:
+      type: string
+      enum: [free, guided, role_play, grammar_focus, pronunciation, vocabulary_challenge]
+
+    StartConversation:
+      type: object
+      required: [learning_path_id, mode]
+      properties:
+        learning_path_id: { type: string, format: uuid }
+        mode: { $ref: "#/components/schemas/ConversationMode" }
+        scenario_id:
+          type: string
+          format: uuid
+          description: Required for guided and role_play
+        correction_style:
+          type: string
+          enum: [inline, end_of_turn, end_of_session]
+          default: end_of_turn
+
+    ConversationSession:
+      type: object
+      required: [id, learning_path_id, mode, status, teaching_language, started_at]
+      properties:
+        id: { type: string, format: uuid }
+        learning_path_id: { type: string, format: uuid }
+        mode: { $ref: "#/components/schemas/ConversationMode" }
+        scenario_id: { type: [string, "null"], format: uuid }
+        status: { type: string, enum: [active, completed, abandoned] }
+        teaching_language: { $ref: "#/components/schemas/LanguageCode" }
+        started_at: { type: string, format: date-time }
+
+    Correction:
+      type: object
+      required: [category, severity, error_code, excerpt, suggestion, explanation]
+      properties:
+        category:
+          type: string
+          enum: [grammar, vocabulary, natural_expression, pronunciation, spelling,
+                 word_order, register, comprehension]
+        severity: { type: string, enum: [minor, moderate, major] }
+        error_code: { type: string, example: en.article.missing }
+        excerpt: { type: string }
+        suggestion: { type: string }
+        explanation: { type: string, description: In the teaching language }
+
+    TutorTurn:
+      type: object
+      required: [reply, understandable, corrections, scores, task_completed]
+      properties:
+        reply: { type: string }
+        understandable:
+          type: boolean
+          description: Would a native listener understand the learner? (communication over perfection)
+        natural_alternative: { type: [string, "null"] }
+        corrections:
+          type: array
+          description: Most severe first; at most 2 (A1-A2), 3 (B1-B2), 5 (C1-C2)
+          items: { $ref: "#/components/schemas/Correction" }
+        scores:
+          type: object
+          description: Advisory 0-1 evidence for the learner model; not grades
+          properties:
+            grammar: { type: number }
+            vocabulary: { type: number }
+            fluency: { type: number }
+            task: { type: number }
+        task_completed: { type: boolean }
+
+    TurnResponse:
+      type: object
+      required: [learner_message_id, tutor_message_id, turn, xp_awarded]
+      properties:
+        learner_message_id: { type: string, format: uuid }
+        tutor_message_id: { type: string, format: uuid }
+        turn: { $ref: "#/components/schemas/TutorTurn" }
+        xp_awarded: { type: integer }
+
+    SkillMastery:
+      type: object
+      required: [skill, mastery, confidence, evidence_count]
+      properties:
+        skill: { $ref: "#/components/schemas/Skill" }
+        mastery: { type: number, minimum: 0, maximum: 1 }
+        confidence: { type: number, minimum: 0, maximum: 1 }
+        evidence_count: { type: integer }
+
+    Recommendation:
+      type: object
+      required: [activity, reason]
+      properties:
+        activity:
+          type: string
+          enum: [vocabulary_review, grammar_lesson, guided_conversation,
+                 listening_practice, continue_path, advance_band]
+        reason: { type: string, description: Human-readable explanation of the rule that fired }
+        error_code: { type: string, description: For grammar_lesson }
+        to: { $ref: "#/components/schemas/Band" }
+
+    XpSummary:
+      type: object
+      required: [total_xp, today_xp, current_streak, longest_streak]
+      properties:
+        total_xp: { type: integer }
+        today_xp: { type: integer }
+        current_streak: { type: integer }
+        longest_streak: { type: integer }
+
+    ProgressResponse:
+      type: object
+      required: [learning_path, skills, due_reviews, lessons_completed, recommendation, xp]
+      properties:
+        learning_path: { $ref: "#/components/schemas/LearningPath" }
+        skills:
+          type: array
+          items: { $ref: "#/components/schemas/SkillMastery" }
+        due_reviews: { type: integer }
+        lessons_completed: { type: integer }
+        recommendation: { $ref: "#/components/schemas/Recommendation" }
+        xp: { $ref: "#/components/schemas/XpSummary" }

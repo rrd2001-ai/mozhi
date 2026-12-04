@@ -1,0 +1,17 @@
+[package]
+name = "mozhi-learning"
+description = "Learning paths, attempts and lesson progress."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mozhi-core.workspace = true
+mozhi-adaptation.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+uuid.workspace = true

@@ -1,0 +1,54 @@
+[workspace]
+resolver = "2"
+members = ["apps/*", "crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "UNLICENSED"
+publish = false
+
+[workspace.dependencies]
+# Internal crates
+mozhi-core = { path = "crates/core" }
+mozhi-config = { path = "crates/config" }
+mozhi-database = { path = "crates/database" }
+mozhi-auth = { path = "crates/auth" }
+mozhi-users = { path = "crates/users" }
+mozhi-languages = { path = "crates/languages" }
+mozhi-learning = { path = "crates/learning" }
+mozhi-curriculum = { path = "crates/curriculum" }
+mozhi-conversations = { path = "crates/conversations" }
+mozhi-ai-tutor = { path = "crates/ai_tutor" }
+mozhi-adaptation = { path = "crates/adaptation" }
+mozhi-gamification = { path = "crates/gamification" }
+# Added to [workspace.dependencies] when first consumed (Phases 2-6):
+# mozhi-speech, mozhi-assessment, mozhi-notifications, mozhi-analytics
+
+# External
+anyhow = "1"
+argon2 = { version = "0.5", features = ["std"] }
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws", "macros"] }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+chrono-tz = "0.10"
+jsonwebtoken = "9"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json", "macros", "migrate"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace", "request-id", "timeout", "limit"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+validator = { version = "0.20", features = ["derive"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

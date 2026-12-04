@@ -1,0 +1,13 @@
+[package]
+name = "mozhi-adaptation"
+description = "Deterministic learner model: recommendations, mastery updates, spaced repetition."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mozhi-core.workspace = true
+chrono.workspace = true
+serde.workspace = true

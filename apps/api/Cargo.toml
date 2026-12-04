@@ -1,0 +1,40 @@
+[package]
+name = "mozhi-api"
+description = "HTTP + WebSocket API server."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "mozhi-api"
+path = "src/main.rs"
+
+[dependencies]
+mozhi-core.workspace = true
+mozhi-config.workspace = true
+mozhi-database.workspace = true
+mozhi-auth.workspace = true
+mozhi-users.workspace = true
+mozhi-languages.workspace = true
+mozhi-learning.workspace = true
+mozhi-curriculum.workspace = true
+mozhi-conversations.workspace = true
+mozhi-ai-tutor.workspace = true
+mozhi-adaptation.workspace = true
+mozhi-gamification.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+validator.workspace = true

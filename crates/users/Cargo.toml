@@ -1,0 +1,15 @@
+[package]
+name = "mozhi-users"
+description = "Accounts, profiles and preferences."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mozhi-core.workspace = true
+chrono.workspace = true
+serde.workspace = true
+sqlx.workspace = true
+uuid.workspace = true

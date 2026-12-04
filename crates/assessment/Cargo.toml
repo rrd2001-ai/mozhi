@@ -1,0 +1,12 @@
+[package]
+name = "mozhi-assessment"
+description = "Placement and periodic assessment scoring."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mozhi-core = { path = "../core" }
+serde.workspace = true
