@@ -1,39 +1,38 @@
-//! Conversation sessions: orchestrates one learner turn end to end.
+//! Conversation sessions with an on-device tutor.
 //!
-//! 1. enforce ownership and the daily AI-turn entitlement;
-//! 2. persist the learner message (so nothing is lost if the provider fails);
-//! 3. build learner context (band, teaching language, recurring errors);
-//! 4. call the tutor through the provider-independent trait;
-//! 5. persist the reply, structured feedback and learner errors;
-//! 6. return the turn. Mastery/XP updates are applied by the caller using the
-//!    deterministic adaptation and gamification crates.
-
-use std::sync::Arc;
-use std::time::Instant;
+//! The model runs on the learner's device. For each turn the client:
+//! 1. fetches [`context`] (learner profile, scenario, recent history);
+//! 2. builds the prompt locally and runs the model;
+//! 3. submits the learner text plus the structured [`TutorTurn`] to
+//!    [`record_turn`].
+//!
+//! The server validates and sanitizes the turn, stores it idempotently (keyed
+//! by `client_turn_id`), records learner errors and recurring-error patterns,
+//! and leaves XP and mastery to the caller's deterministic code.
 
 use chrono::{DateTime, Utc};
-use mozhi_ai_tutor::prompt::PROMPT_VERSION;
 use mozhi_ai_tutor::{
-    ConversationMode, CorrectionStyle, HistoryMessage, LanguageModel, LearnerContext, Role,
-    Scenario, TutorError, TutorRequest, TutorTurn,
+    ConversationMode, CorrectionStyle, EngineInfo, LearnerContext, Scenario, TutorTurn,
+    MAX_LEARNER_CHARS,
 };
 use mozhi_core::{Band, Error, LanguageCode};
 use serde::Serialize;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-/// Max prior messages sent to the model.
+/// Prior messages returned for prompt building.
 const HISTORY_WINDOW: i64 = 20;
-pub const MAX_MESSAGE_CHARS: usize = 1_000;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Session {
     pub id: Uuid,
     pub learning_path_id: Uuid,
     pub mode: ConversationMode,
+    pub correction_style: CorrectionStyle,
     pub scenario_id: Option<Uuid>,
     pub status: String,
     pub teaching_language: LanguageCode,
+    pub task_completed: bool,
     pub started_at: DateTime<Utc>,
 }
 
@@ -51,11 +50,18 @@ pub async fn start(
     teaching: LanguageCode,
     s: StartSession,
 ) -> Result<Session, Error> {
-    let style = match s.correction_style {
-        CorrectionStyle::Inline => "inline",
-        CorrectionStyle::EndOfTurn => "end_of_turn",
-        CorrectionStyle::EndOfSession => "end_of_session",
-    };
+    if let Some(id) = s.scenario_id {
+        let published: Option<bool> = sqlx::query_scalar(
+            "SELECT status = 'published' FROM conversation_scenarios WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(Error::internal)?;
+        if published != Some(true) {
+            return Err(Error::NotFound("scenario"));
+        }
+    }
     let row = sqlx::query(
         "INSERT INTO conversation_sessions
              (learning_path_id, scenario_id, mode, correction_style, band_at_start, teaching_language)
@@ -65,35 +71,28 @@ pub async fn start(
     .bind(s.learning_path_id)
     .bind(s.scenario_id)
     .bind(s.mode.as_str())
-    .bind(style)
+    .bind(s.correction_style.as_str())
     .bind(band.as_str())
     .bind(teaching.as_str())
     .fetch_one(pool)
     .await
-    .map_err(|e| match &e {
-        sqlx::Error::Database(db) if db.code().as_deref() == Some("23503") => {
-            Error::NotFound("scenario")
-        }
-        _ => Error::internal(e),
-    })?;
+    .map_err(Error::internal)?;
     Ok(Session {
         id: row.get("id"),
         learning_path_id: s.learning_path_id,
         mode: s.mode,
+        correction_style: s.correction_style,
         scenario_id: s.scenario_id,
         status: "active".into(),
         teaching_language: teaching,
+        task_completed: false,
         started_at: row.get("started_at"),
     })
 }
 
-/// Session row joined with its path, scoped to the owner.
+/// Session joined with its path and scenario, scoped to the owner.
 pub struct OwnedSession {
-    pub session_id: Uuid,
-    pub learning_path_id: Uuid,
-    pub status: String,
-    pub mode: String,
-    pub correction_style: String,
+    pub session: Session,
     pub persona: String,
     pub scenario: Option<Scenario>,
     pub learner: LearnerContext,
@@ -106,11 +105,18 @@ pub async fn load_owned(
 ) -> Result<OwnedSession, Error> {
     let row = sqlx::query(
         "SELECT s.id, s.learning_path_id, s.status, s.mode, s.correction_style, s.tutor_persona,
-                s.teaching_language, p.source_language, p.target_language, p.proficiency_band,
-                sc.slug AS scenario_slug, sc.brief AS scenario_brief
+                s.teaching_language, COALESCE(s.task_completed, false) AS task_completed, s.started_at,
+                p.source_language, p.target_language, p.proficiency_band,
+                sc.id AS scenario_id, sc.slug AS scenario_slug, sc.brief AS scenario_brief,
+                COALESCE(lt.title, le.title) AS scenario_title,
+                COALESCE(lt.description, le.description) AS scenario_description
          FROM conversation_sessions s
          JOIN learning_paths p ON p.id = s.learning_path_id
          LEFT JOIN conversation_scenarios sc ON sc.id = s.scenario_id
+         LEFT JOIN conversation_scenario_localizations lt
+                ON lt.scenario_id = sc.id AND lt.teaching_language = s.teaching_language
+         LEFT JOIN conversation_scenario_localizations le
+                ON le.scenario_id = sc.id AND le.teaching_language = 'en'
          WHERE s.id = $1 AND p.user_id = $2",
     )
     .bind(session_id)
@@ -131,24 +137,35 @@ pub async fn load_owned(
     .await
     .map_err(Error::internal)?;
 
-    let scenario_slug: Option<String> = row.get("scenario_slug");
-    let scenario_brief: Option<serde_json::Value> = row.get("scenario_brief");
+    let teaching: LanguageCode = row.get::<String, _>("teaching_language").parse()?;
+    let scenario_id: Option<Uuid> = row.get("scenario_id");
 
     Ok(OwnedSession {
-        session_id: row.get("id"),
-        learning_path_id,
-        status: row.get("status"),
-        mode: row.get("mode"),
-        correction_style: row.get("correction_style"),
+        session: Session {
+            id: row.get("id"),
+            learning_path_id,
+            mode: ConversationMode::parse(row.get("mode")),
+            correction_style: CorrectionStyle::parse(row.get("correction_style")),
+            scenario_id,
+            status: row.get("status"),
+            teaching_language: teaching,
+            task_completed: row.get("task_completed"),
+            started_at: row.get("started_at"),
+        },
         persona: row.get("tutor_persona"),
-        scenario: scenario_slug.map(|slug| Scenario {
-            slug,
-            brief: scenario_brief.unwrap_or(serde_json::Value::Null),
+        scenario: scenario_id.map(|id| Scenario {
+            id,
+            slug: row.get("scenario_slug"),
+            brief: row
+                .get::<Option<serde_json::Value>, _>("scenario_brief")
+                .unwrap_or(serde_json::Value::Null),
+            title: row.get("scenario_title"),
+            description: row.get("scenario_description"),
         }),
         learner: LearnerContext {
             source_language: row.get::<String, _>("source_language").parse()?,
             target_language: row.get::<String, _>("target_language").parse()?,
-            teaching_language: row.get::<String, _>("teaching_language").parse()?,
+            teaching_language: teaching,
             band: row.get::<String, _>("proficiency_band").parse()?,
             recurring_errors: recurring,
             focus_vocabulary: vec![],
@@ -156,113 +173,162 @@ pub async fn load_owned(
     })
 }
 
-/// Daily AI-turn limit from `plan_entitlements` (NULL limit = unlimited).
-pub async fn check_turn_quota(pool: &PgPool, user_id: Uuid) -> Result<(), Error> {
-    let (used, limit): (i64, Option<i32>) = sqlx::query_as(
-        "SELECT
-            (SELECT count(*) FROM ai_usage_events
-              WHERE user_id = $1 AND capability = 'chat' AND succeeded
-                AND created_at >= date_trunc('day', now())),
-            (SELECT pe.limit_value FROM plan_entitlements pe
-              WHERE pe.entitlement = 'ai_turns_per_day'
-                AND pe.plan = COALESCE(
-                    (SELECT plan FROM subscriptions
-                      WHERE user_id = $1 AND status IN ('active', 'trialing')
-                      ORDER BY current_period_end DESC NULLS LAST LIMIT 1),
-                    'free'))",
+#[derive(Debug, Clone, Serialize)]
+pub struct MessageView {
+    pub id: Uuid,
+    pub seq: i32,
+    pub role: String,
+    pub content: String,
+    pub created_at: DateTime<Utc>,
+    /// Present on learner messages that were evaluated.
+    pub feedback: Option<serde_json::Value>,
+}
+
+/// Everything a client needs to render a conversation and prompt its engine.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConversationContext {
+    pub session: Session,
+    pub persona: String,
+    pub learner: LearnerContext,
+    pub scenario: Option<Scenario>,
+    /// Most recent messages, oldest first.
+    pub messages: Vec<MessageView>,
+}
+
+pub async fn context(pool: &PgPool, owned: OwnedSession) -> Result<ConversationContext, Error> {
+    let mut messages: Vec<MessageView> = sqlx::query(
+        "SELECT m.id, m.seq, m.role, m.content, m.created_at,
+                CASE WHEN f.message_id IS NULL THEN NULL ELSE jsonb_build_object(
+                    'understandable', f.understandable,
+                    'natural_alternative', f.natural_alternative,
+                    'explanation', f.explanation,
+                    'scores', f.scores,
+                    'corrections', COALESCE((
+                        SELECT jsonb_agg(jsonb_build_object(
+                                   'category', e.category, 'severity', e.severity,
+                                   'error_code', e.error_code, 'excerpt', e.excerpt,
+                                   'suggestion', e.correction) ORDER BY e.occurred_at)
+                        FROM learner_errors e WHERE e.message_id = m.id), '[]'::jsonb)
+                ) END AS feedback
+         FROM conversation_messages m
+         LEFT JOIN message_feedback f ON f.message_id = m.id
+         WHERE m.session_id = $1 AND m.role <> 'system'
+         ORDER BY m.seq DESC LIMIT $2",
     )
-    .bind(user_id)
-    .fetch_one(pool)
+    .bind(owned.session.id)
+    .bind(HISTORY_WINDOW)
+    .fetch_all(pool)
     .await
-    .map_err(Error::internal)?;
-    match limit {
-        Some(l) if used >= l as i64 => Err(Error::LimitExceeded("daily AI conversation turns")),
-        _ => Ok(()),
-    }
+    .map_err(Error::internal)?
+    .into_iter()
+    .map(|r| MessageView {
+        id: r.get("id"),
+        seq: r.get("seq"),
+        role: r.get("role"),
+        content: r.get("content"),
+        created_at: r.get("created_at"),
+        feedback: r.get("feedback"),
+    })
+    .collect();
+    messages.reverse();
+    Ok(ConversationContext {
+        session: owned.session,
+        persona: owned.persona,
+        learner: owned.learner,
+        scenario: owned.scenario,
+        messages,
+    })
+}
+
+pub struct ClientTurn {
+    pub client_turn_id: Uuid,
+    pub learner_text: String,
+    pub turn: TutorTurn,
+    pub engine: EngineInfo,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TurnResult {
     pub learner_message_id: Uuid,
     pub tutor_message_id: Uuid,
+    /// The sanitized turn as stored (corrections capped by band).
     pub turn: TutorTurn,
+    /// True when this client_turn_id was already stored; nothing changed.
+    pub replayed: bool,
 }
 
-pub async fn take_turn(
+/// Store one client-evaluated turn. Idempotent on `client_turn_id`.
+pub async fn record_turn(
     pool: &PgPool,
-    tutor: &Arc<dyn LanguageModel>,
     user_id: Uuid,
-    session: OwnedSession,
-    learner_text: &str,
+    owned: &OwnedSession,
+    t: ClientTurn,
 ) -> Result<TurnResult, Error> {
-    let text = learner_text.trim();
-    if text.is_empty() || text.chars().count() > MAX_MESSAGE_CHARS {
+    let text = t.learner_text.trim();
+    if text.is_empty() || text.chars().count() > MAX_LEARNER_CHARS {
         return Err(Error::Validation(format!(
-            "message must be 1-{MAX_MESSAGE_CHARS} characters"
+            "learner_text must be 1-{MAX_LEARNER_CHARS} characters"
         )));
     }
-    if session.status != "active" {
+    t.turn.validate()?;
+    t.engine.validate()?;
+
+    let session_id = owned.session.id;
+    let path_id = owned.session.learning_path_id;
+    let turn = t.turn.sanitize(owned.learner.band);
+
+    // Replay: return what was stored the first time.
+    if let Some((learner_id, tutor_id)) = existing_turn(pool, session_id, t.client_turn_id).await? {
+        return Ok(TurnResult {
+            learner_message_id: learner_id,
+            tutor_message_id: tutor_id,
+            turn,
+            replayed: true,
+        });
+    }
+    if owned.session.status != "active" {
         return Err(Error::Conflict("conversation has ended"));
     }
-    check_turn_quota(pool, user_id).await?;
-
-    let history = load_history(pool, session.session_id).await?;
-    let learner_message_id =
-        insert_message(pool, session.session_id, "learner", text, None).await?;
-
-    let request = TutorRequest {
-        learner: session.learner.clone(),
-        mode: parse_mode(&session.mode),
-        correction_style: parse_style(&session.correction_style),
-        persona: session.persona.clone(),
-        scenario: session.scenario.clone(),
-        history,
-        learner_message: text.to_string(),
-    };
-
-    let started = Instant::now();
-    let result = tutor.tutor_turn(request).await;
-    let latency_ms = started.elapsed().as_millis() as i32;
-    record_usage(pool, user_id, tutor.as_ref(), latency_ms, result.is_ok()).await?;
-
-    let turn = result
-        .map_err(|e| match e {
-            TutorError::RateLimited | TutorError::Timeout | TutorError::Unavailable(_) => {
-                Error::Unavailable("AI tutor")
-            }
-            TutorError::MalformedOutput(_) | TutorError::Refused => Error::Unavailable("AI tutor"),
-        })?
-        .sanitize(session.learner.band);
 
     let mut tx = pool.begin().await.map_err(Error::internal)?;
+    let learner_message_id = insert_message(
+        &mut *tx,
+        session_id,
+        "learner",
+        text,
+        None,
+        t.client_turn_id,
+    )
+    .await?;
     let tutor_message_id = insert_message(
         &mut *tx,
-        session.session_id,
+        session_id,
         "tutor",
         &turn.reply,
-        Some(session.learner.target_language),
+        Some(owned.learner.target_language),
+        t.client_turn_id,
     )
     .await?;
 
     sqlx::query(
         "INSERT INTO message_feedback
              (message_id, understandable, natural_alternative, explanation, scores,
-              model_provider, model_name, prompt_version)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+              model_provider, model_name, prompt_version, engine_kind)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $6)",
     )
     .bind(learner_message_id)
     .bind(turn.understandable)
     .bind(&turn.natural_alternative)
     .bind(turn.corrections.first().map(|c| c.explanation.as_str()))
     .bind(serde_json::to_value(&turn.scores).map_err(Error::internal)?)
-    .bind(tutor.provider())
-    .bind(tutor.model())
-    .bind(PROMPT_VERSION)
+    .bind(t.engine.kind.as_str())
+    .bind(&t.engine.model)
+    .bind(&t.engine.prompt_version)
     .execute(&mut *tx)
     .await
     .map_err(Error::internal)?;
 
-    let lang = session.learner.target_language.as_str();
+    let lang = owned.learner.target_language.as_str();
     for c in &turn.corrections {
         let code = normalize_error_code(lang, c.category.as_str(), &c.error_code);
         sqlx::query(
@@ -270,7 +336,7 @@ pub async fn take_turn(
                  (learning_path_id, source, message_id, category, error_code, severity, excerpt, correction)
              VALUES ($1, 'conversation', $2, $3, $4, $5, $6, $7)",
         )
-        .bind(session.learning_path_id)
+        .bind(path_id)
         .bind(learner_message_id)
         .bind(c.category.as_str())
         .bind(&code)
@@ -291,7 +357,7 @@ pub async fn take_turn(
                  last_seen_at = now(),
                  resolved_at = NULL",
         )
-        .bind(session.learning_path_id)
+        .bind(path_id)
         .bind(&code)
         .bind(c.category.as_str())
         .execute(&mut *tx)
@@ -301,69 +367,83 @@ pub async fn take_turn(
 
     if turn.task_completed {
         sqlx::query("UPDATE conversation_sessions SET task_completed = TRUE WHERE id = $1")
-            .bind(session.session_id)
+            .bind(session_id)
             .execute(&mut *tx)
             .await
             .map_err(Error::internal)?;
     }
-    tx.commit().await.map_err(Error::internal)?;
+
+    sqlx::query(
+        "INSERT INTO ai_usage_events (user_id, capability, provider, model, latency_ms, succeeded)
+         VALUES ($1, 'chat', $2, $3, $4, true)",
+    )
+    .bind(user_id)
+    .bind(t.engine.kind.as_str())
+    .bind(&t.engine.model)
+    .bind(t.engine.latency_ms.map(|v| v.min(i32::MAX as u32) as i32))
+    .execute(&mut *tx)
+    .await
+    .map_err(Error::internal)?;
+
+    match tx.commit().await {
+        Ok(()) => {}
+        // A concurrent retry of the same turn won the race: treat as replay.
+        Err(e) if mozhi_database_unique(&e) => {
+            if let Some((l, tu)) = existing_turn(pool, session_id, t.client_turn_id).await? {
+                return Ok(TurnResult {
+                    learner_message_id: l,
+                    tutor_message_id: tu,
+                    turn,
+                    replayed: true,
+                });
+            }
+            return Err(Error::internal(e));
+        }
+        Err(e) => return Err(Error::internal(e)),
+    }
 
     Ok(TurnResult {
         learner_message_id,
         tutor_message_id,
         turn,
+        replayed: false,
     })
 }
 
-/// End a session and enqueue the summary job for the worker.
+fn mozhi_database_unique(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::Database(db) if db.code().as_deref() == Some("23505"))
+}
+
+async fn existing_turn(
+    pool: &PgPool,
+    session_id: Uuid,
+    client_turn_id: Uuid,
+) -> Result<Option<(Uuid, Uuid)>, Error> {
+    let rows: Vec<(String, Uuid)> = sqlx::query_as(
+        "SELECT role, id FROM conversation_messages
+         WHERE session_id = $1 AND client_turn_id = $2",
+    )
+    .bind(session_id)
+    .bind(client_turn_id)
+    .fetch_all(pool)
+    .await
+    .map_err(Error::internal)?;
+    let learner = rows.iter().find(|(r, _)| r == "learner").map(|(_, id)| *id);
+    let tutor = rows.iter().find(|(r, _)| r == "tutor").map(|(_, id)| *id);
+    Ok(learner.zip(tutor))
+}
+
+/// End a session. Summaries are generated on the device in this design.
 pub async fn end(pool: &PgPool, session_id: Uuid) -> Result<(), Error> {
-    let mut tx = pool.begin().await.map_err(Error::internal)?;
-    let affected = sqlx::query(
+    sqlx::query(
         "UPDATE conversation_sessions SET status = 'completed', ended_at = now()
          WHERE id = $1 AND status = 'active'",
     )
     .bind(session_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(Error::internal)?
-    .rows_affected();
-    if affected == 1 {
-        sqlx::query(
-            "INSERT INTO jobs (kind, payload, dedupe_key)
-             VALUES ('session_summary', jsonb_build_object('session_id', $1::uuid), 'session_summary:' || $1::text)
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(session_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(Error::internal)?;
-    }
-    tx.commit().await.map_err(Error::internal)
-}
-
-async fn load_history(pool: &PgPool, session_id: Uuid) -> Result<Vec<HistoryMessage>, Error> {
-    let mut rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT role, content FROM conversation_messages
-         WHERE session_id = $1 AND role <> 'system'
-         ORDER BY seq DESC LIMIT $2",
-    )
-    .bind(session_id)
-    .bind(HISTORY_WINDOW)
-    .fetch_all(pool)
+    .execute(pool)
     .await
     .map_err(Error::internal)?;
-    rows.reverse();
-    Ok(rows
-        .into_iter()
-        .map(|(role, content)| HistoryMessage {
-            role: if role == "learner" {
-                Role::Learner
-            } else {
-                Role::Tutor
-            },
-            content,
-        })
-        .collect())
+    Ok(())
 }
 
 async fn insert_message<'e, E>(
@@ -372,56 +452,89 @@ async fn insert_message<'e, E>(
     role: &str,
     content: &str,
     lang: Option<LanguageCode>,
+    client_turn_id: Uuid,
 ) -> Result<Uuid, Error>
 where
     E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
-    // seq assigned from the current max; the UNIQUE (session_id, seq)
-    // constraint rejects a concurrent duplicate rather than corrupting order.
+    // seq from the current max; UNIQUE (session_id, seq) rejects a concurrent
+    // duplicate rather than corrupting order.
     sqlx::query_scalar(
-        "INSERT INTO conversation_messages (session_id, seq, role, content, language_code)
+        "INSERT INTO conversation_messages (session_id, seq, role, content, language_code, client_turn_id)
          VALUES ($1, COALESCE((SELECT max(seq) FROM conversation_messages WHERE session_id = $1), 0) + 1,
-                 $2, $3, $4)
+                 $2, $3, $4, $5)
          RETURNING id",
     )
     .bind(session_id)
     .bind(role)
     .bind(content)
     .bind(lang.map(|l| l.as_str()))
+    .bind(client_turn_id)
     .fetch_one(exec)
     .await
     .map_err(|e| match &e {
         sqlx::Error::Database(db) if db.code().as_deref() == Some("23505") => {
-            Error::Conflict("another message is being processed for this conversation")
+            Error::Conflict("another turn is being saved for this conversation; retry")
         }
         _ => Error::internal(e),
     })
 }
 
-async fn record_usage(
+#[derive(Debug, Clone, Serialize)]
+pub struct ScenarioSummary {
+    pub id: Uuid,
+    pub slug: String,
+    pub mode: ConversationMode,
+    pub domain: Option<String>,
+    pub min_band: String,
+    pub max_band: String,
+    pub is_premium: bool,
+    pub title: String,
+    pub description: String,
+}
+
+/// Published scenarios whose band range includes `band`, localized in the
+/// teaching language (English fallback). Band codes sort lexicographically.
+pub async fn scenarios(
     pool: &PgPool,
-    user_id: Uuid,
-    tutor: &dyn LanguageModel,
-    latency_ms: i32,
-    succeeded: bool,
-) -> Result<(), Error> {
-    sqlx::query(
-        "INSERT INTO ai_usage_events (user_id, capability, provider, model, latency_ms, succeeded)
-         VALUES ($1, 'chat', $2, $3, $4, $5)",
+    band: Band,
+    teaching: LanguageCode,
+) -> Result<Vec<ScenarioSummary>, Error> {
+    let rows = sqlx::query(
+        "SELECT s.id, s.slug, s.mode, s.domain, s.min_band, s.max_band, s.is_premium,
+                COALESCE(lt.title, le.title, s.slug) AS title,
+                COALESCE(lt.description, le.description, '') AS description
+         FROM conversation_scenarios s
+         LEFT JOIN conversation_scenario_localizations lt
+                ON lt.scenario_id = s.id AND lt.teaching_language = $2
+         LEFT JOIN conversation_scenario_localizations le
+                ON le.scenario_id = s.id AND le.teaching_language = 'en'
+         WHERE s.status = 'published' AND s.min_band <= $1 AND s.max_band >= $1
+         ORDER BY s.min_band, s.slug",
     )
-    .bind(user_id)
-    .bind(tutor.provider())
-    .bind(tutor.model())
-    .bind(latency_ms)
-    .bind(succeeded)
-    .execute(pool)
+    .bind(band.as_str())
+    .bind(teaching.as_str())
+    .fetch_all(pool)
     .await
     .map_err(Error::internal)?;
-    Ok(())
+    Ok(rows
+        .into_iter()
+        .map(|r| ScenarioSummary {
+            id: r.get("id"),
+            slug: r.get("slug"),
+            mode: ConversationMode::parse(r.get("mode")),
+            domain: r.get("domain"),
+            min_band: r.get("min_band"),
+            max_band: r.get("max_band"),
+            is_premium: r.get("is_premium"),
+            title: r.get("title"),
+            description: r.get("description"),
+        })
+        .collect())
 }
 
 /// Accept only `<lang>.<segment>[.<segment>]*` codes in lowercase ASCII;
-/// anything else from the model becomes `<lang>.<category>.other`.
+/// anything else becomes `<lang>.<category>.other`.
 pub fn normalize_error_code(lang: &str, category: &str, code: &str) -> String {
     let valid = code.len() <= 80
         && code.starts_with(&format!("{lang}."))
@@ -439,31 +552,12 @@ pub fn normalize_error_code(lang: &str, category: &str, code: &str) -> String {
     }
 }
 
-pub fn parse_mode(s: &str) -> ConversationMode {
-    match s {
-        "guided" => ConversationMode::Guided,
-        "role_play" => ConversationMode::RolePlay,
-        "grammar_focus" => ConversationMode::GrammarFocus,
-        "pronunciation" => ConversationMode::Pronunciation,
-        "vocabulary_challenge" => ConversationMode::VocabularyChallenge,
-        _ => ConversationMode::Free,
-    }
-}
-
-fn parse_style(s: &str) -> CorrectionStyle {
-    match s {
-        "inline" => CorrectionStyle::Inline,
-        "end_of_session" => CorrectionStyle::EndOfSession,
-        _ => CorrectionStyle::EndOfTurn,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn error_codes_from_models_are_constrained() {
+    fn error_codes_from_engines_are_constrained() {
         assert_eq!(
             normalize_error_code("en", "grammar", "en.article.missing"),
             "en.article.missing"

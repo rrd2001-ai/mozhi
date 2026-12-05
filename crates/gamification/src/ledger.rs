@@ -67,12 +67,14 @@ pub async fn award(pool: &PgPool, a: Award<'_>) -> Result<bool, Error> {
 pub struct XpSummary {
     pub total_xp: i64,
     pub today_xp: i64,
+    pub today_active_seconds: i64,
     pub current_streak: i32,
     pub longest_streak: i32,
 }
 
 pub async fn summary(pool: &PgPool, user_id: Uuid) -> Result<XpSummary, Error> {
-    let (total_xp, today_xp, current, longest, last_goal, freezes): (
+    let (total_xp, today_xp, today_active_seconds, current, longest, last_goal, freezes): (
+        i64,
         i64,
         i64,
         i32,
@@ -82,10 +84,14 @@ pub async fn summary(pool: &PgPool, user_id: Uuid) -> Result<XpSummary, Error> {
     ) = sqlx::query_as(
         "SELECT
              COALESCE((SELECT sum(amount) FROM xp_transactions WHERE user_id = $1), 0)::bigint,
-             COALESCE((SELECT da.xp_earned FROM daily_activity da JOIN user_preferences up USING (user_id)
-                       WHERE da.user_id = $1 AND da.activity_date = (now() AT TIME ZONE up.timezone)::date), 0)::bigint,
+             COALESCE(td.xp_earned, 0)::bigint,
+             COALESCE(td.active_seconds, 0)::bigint,
              s.current_length, s.longest_length, s.last_goal_date, s.freezes_available
-         FROM streaks s WHERE s.user_id = $1",
+         FROM streaks s
+         JOIN user_preferences up ON up.user_id = s.user_id
+         LEFT JOIN daily_activity td
+                ON td.user_id = s.user_id AND td.activity_date = (now() AT TIME ZONE up.timezone)::date
+         WHERE s.user_id = $1",
     )
     .bind(user_id)
     .fetch_optional(pool)
@@ -110,6 +116,7 @@ pub async fn summary(pool: &PgPool, user_id: Uuid) -> Result<XpSummary, Error> {
     Ok(XpSummary {
         total_xp,
         today_xp,
+        today_active_seconds,
         current_streak: crate::streak::displayed(streak, today),
         longest_streak: longest,
     })

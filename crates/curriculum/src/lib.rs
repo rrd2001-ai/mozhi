@@ -6,6 +6,7 @@
 //! translation exercises is resolved from the concept library. That is how one
 //! course per target language serves three source languages.
 
+pub mod course_map;
 pub mod grading;
 pub mod lessons;
 

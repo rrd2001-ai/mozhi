@@ -4,6 +4,7 @@
 //! earn XP whether or not they contain mistakes, and wrong answers never
 //! subtract XP. Speaking should feel safe.
 
+pub mod activity;
 pub mod ledger;
 pub mod streak;
 

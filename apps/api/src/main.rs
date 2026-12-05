@@ -1,15 +1,10 @@
-mod error;
-mod extract;
-mod routes;
-mod state;
-
-use std::sync::Arc;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::Context;
 use axum::http::{header, HeaderValue, Method};
-use mozhi_ai_tutor::mock::MockTutor;
-use mozhi_ai_tutor::LanguageModel;
+use mozhi_api::rate_limit::RateLimiter;
+use mozhi_api::{routes, AppState};
 use mozhi_auth::TokenIssuer;
 use mozhi_config::{Config, Environment};
 use tower_http::cors::CorsLayer;
@@ -18,8 +13,6 @@ use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetReques
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
-
-use crate::state::AppState;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -30,22 +23,10 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("connecting to PostgreSQL")?;
 
-    let tutor: Arc<dyn LanguageModel> = match config.ai.provider.as_str() {
-        "mock" => Arc::new(MockTutor),
-        other => {
-            // Real adapters are added in Phase 3 (see docs/implementation-plan.md).
-            tracing::warn!(
-                provider = other,
-                "AI provider adapter not implemented; using mock tutor"
-            );
-            Arc::new(MockTutor)
-        }
-    };
-
     let state = AppState {
         db,
         tokens: TokenIssuer::new(&config.auth),
-        tutor,
+        limiter: RateLimiter::new(config.trust_proxy),
     };
 
     let app = routes::router(state)
@@ -63,9 +44,12 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("binding {}", config.http_addr))?;
     tracing::info!(addr = %config.http_addr, "mozhi-api listening");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
     Ok(())
 }
 

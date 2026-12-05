@@ -1,11 +1,19 @@
 [package]
 name = "mozhi-api"
-description = "HTTP + WebSocket API server."
+description = "HTTP API server."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+# Integration tests need a PostgreSQL server: DATABASE_URL must point at a
+# role allowed to create databases. Run: cargo test -p mozhi-api --features db-tests
+db-tests = []
 
 [[bin]]
 name = "mozhi-api"
@@ -38,3 +46,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 validator.workspace = true
+
+[dev-dependencies]
+tower = { workspace = true, features = ["util"] }
+http-body-util = "0.1"

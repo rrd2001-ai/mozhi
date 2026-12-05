@@ -30,7 +30,9 @@ pub struct Config {
     pub redis_url: Option<String>,
     pub auth: AuthConfig,
     pub cors_origins: Vec<String>,
-    pub ai: AiConfig,
+    /// Trust the first `X-Forwarded-For` entry for client IPs (only behind
+    /// a proxy that sets it). Used by rate limiting.
+    pub trust_proxy: bool,
 }
 
 #[derive(Clone)]
@@ -46,16 +48,6 @@ pub struct AuthConfig {
     pub jwt_issuer: String,
     pub access_token_ttl: Duration,
     pub refresh_token_ttl: Duration,
-}
-
-#[derive(Clone)]
-pub struct AiConfig {
-    /// `mock` (deterministic, offline), `anthropic`, `openai_compatible`, `ollama`.
-    pub provider: String,
-    pub model: String,
-    pub api_key: Option<String>,
-    pub base_url: Option<String>,
-    pub request_timeout: Duration,
 }
 
 // Hand-written so secrets never reach logs via `{:?}`.
@@ -108,13 +100,7 @@ impl Config {
             cors_origins: opt("CORS_ORIGINS")
                 .map(|s| s.split(',').map(|o| o.trim().to_string()).collect())
                 .unwrap_or_default(),
-            ai: AiConfig {
-                provider: opt("AI_PROVIDER").unwrap_or_else(|| "mock".into()),
-                model: opt("AI_MODEL").unwrap_or_default(),
-                api_key: opt("AI_API_KEY"),
-                base_url: opt("AI_BASE_URL"),
-                request_timeout: Duration::from_secs(parse_or("AI_TIMEOUT_SECS", 20)?),
-            },
+            trust_proxy: parse_or("TRUST_PROXY", false)?,
         })
     }
 }

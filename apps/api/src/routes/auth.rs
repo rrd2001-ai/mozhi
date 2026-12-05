@@ -1,6 +1,6 @@
+use crate::extract::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::Json;
 use mozhi_auth::{password, refresh};
 use mozhi_core::{Error, LanguageCode};
 use serde::{Deserialize, Serialize};
