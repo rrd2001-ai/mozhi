@@ -6,12 +6,18 @@ directions are modelled, and why the schema looks the way it does.
 ## 1. Runtime shape
 
 ```
-Flutter (Android/iOS) ─┐                       ┌─► PostgreSQL (source of truth, job queue)
-                       ├─► mozhi-api (Axum) ───┼─► Redis (rate limits, quotas, cache; Phase 1.15+)
-Next.js (web)  ────────┘     REST + WebSocket  ├─► Object storage (audio; Phase 4)
-                                               └─► AI providers via traits (LLM, STT, TTS)
-                             mozhi-worker ─────► PostgreSQL jobs (summaries, decay, exports, deletion)
+Flutter (Android/iOS) ─┐                    ┌─► PostgreSQL (source of truth, job queue)
+  on-device tutor      ├─► mozhi-api (Axum) ┼─► Redis (shared rate limits/quotas; later)
+Next.js (web)  ────────┘        REST        └─► Object storage (audio; Phase 4)
+  WebLLM tutor (WebGPU)
+                          mozhi-worker ─────► PostgreSQL jobs (decay, exports, deletion)
 ```
+
+The AI tutor runs **on the learner's device** (WebLLM in the browser, a
+native runtime in Flutter, a rule-based fallback everywhere). The server
+never calls a model and holds no AI provider keys. Clients send the
+structured result of each turn; the server validates it, sanitizes it and
+treats it as advisory evidence. See [client-architecture.md](client-architecture.md).
 
 A **modular monolith**: one deployable API, one worker, sharing domain crates.
 Each crate owns its tables and exposes plain async functions taking a `PgPool`.
@@ -31,7 +37,7 @@ behind HTTP; no other crate reads its tables directly.
 | `learning` | learning paths, attempts, skill mastery writes | `learning_paths`, `skill_mastery`, `learning_attempts`, `lesson_*`. |
 | `curriculum` | concept library, courses, lesson delivery, grading | `concepts` … `exercise_localizations`, `content_reviews`. |
 | `conversations` | sessions, turn orchestration, error recording | `conversation_*`, `message_feedback`, `learner_error*`, `ai_usage_events`. |
-| `ai_tutor` | `LanguageModel` trait, structured types, prompts, mock | No DB. |
+| `ai_tutor` | tutor contract: `TutorTurn`, `EngineInfo`, validation and sanitizing of client-generated turns | No DB, no model calls. |
 | `adaptation` | recommender, mastery maths, SRS | Pure functions. |
 | `speech` | STT/TTS/pronunciation traits | Phase 4. |
 | `assessment` | placement staircase, per-skill scoring | Pure functions. |
@@ -133,31 +139,34 @@ All PRD §12 core tables are present. `user_achievements`, `streaks` and
 ## 5. Request lifecycle: a conversation turn
 
 ```
-POST /conversations/{id}/messages  (or WS frame)
-  │ AuthUser extractor verifies JWT
+client: GET /conversations/{id}  → persona, learner context, scenario, last 20 messages
+client: local engine builds the prompt, generates a TutorTurn (reply streams locally)
+POST /conversations/{id}/turns  {client_turn_id, learner_text, turn, engine}
+  │ AuthUser extractor verifies JWT; write rate limit
   ├─ conversations::load_owned      session ⨝ path, scoped to user → 404 otherwise
-  ├─ conversations::take_turn
-  │    ├─ validate (1–1000 chars, session active)
-  │    ├─ check_turn_quota          plan_entitlements × ai_usage_events
-  │    ├─ insert learner message    (persisted before calling the provider)
-  │    ├─ LanguageModel::tutor_turn (structured TutorTurn)
-  │    ├─ record ai_usage_events    (success or failure, latency)
-  │    ├─ sanitize                  clamp scores, cap corrections by band
-  │    └─ tx: tutor message, message_feedback, learner_errors, error patterns
-  ├─ gamification::ledger::award    idempotency key "turn:<message id>"
-  └─ learning::observe_skill × 3    weight 0.5: AI scores are advisory
+  ├─ conversations::record_turn
+  │    ├─ validate                  lengths, engine info, session active (409 otherwise)
+  │    ├─ replay check              same client_turn_id → stored result, replayed: true
+  │    ├─ sanitize                  clamp scores, cap corrections by band, normalise error codes
+  │    └─ tx: learner + tutor messages, message_feedback (engine kind), learner_errors,
+  │           error patterns, ai_usage_events (model, latency)
+  ├─ gamification::ledger::award    idempotency key "turn:<message id>", daily cap
+  ├─ gamification::activity::record 45 s per turn → goal met → streak
+  └─ learning::observe_skill × 3    weight 0.25: client evaluations are weak evidence
 ```
 
 The model never decides XP, mastery or band directly. It supplies evidence
-that deterministic code weighs.
+that deterministic server code weighs, and because it runs on a device the
+server does not control, that evidence counts for less than server-graded
+lesson answers.
 
 ## 6. Security notes
 
 - Passwords: Argon2id, hashed on the blocking pool; login equalises timing for unknown emails.
 - Tokens: 15-minute access JWT; refresh tokens are 256-bit random, stored hashed, rotated, family-revoked on reuse.
 - Ownership: every path-scoped query joins on `user_id`; foreign ids return 404, not 403.
-- WebSocket auth uses a first frame, never a URL parameter.
 - Answer keys are stripped server-side; grading happens on the server only.
-- Model output is parsed into a strict schema; error codes from the model are normalised to `<lang>.<segment>…`.
+- Client-generated tutor turns are validated against a strict schema and sanitized; error codes are normalised to `<lang>.<segment>…`. A modified client can inflate its own conversation feedback (capped XP, low mastery weight) but cannot affect lesson grading.
 - Analytics events carry ids and enums only.
-- Rate limiting is **not yet implemented** (plan item 1.15) and is required before public exposure.
+- Rate limiting: in-memory, per IP: 10/min on `/auth/*`, 120/min on writes. Set `TRUST_PROXY=true` only behind a proxy that sets `X-Forwarded-For`. Use Redis once there is more than one API instance.
+- Web client: the refresh token is in `localStorage` for now (XSS-readable); moving it to an `HttpOnly` cookie is plan item 1.21.

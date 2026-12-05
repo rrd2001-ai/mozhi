@@ -1,4 +1,4 @@
-use mozhi_core::{Band, LanguageCode};
+use mozhi_core::{Band, Error, LanguageCode};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,6 +23,17 @@ impl ConversationMode {
             Self::VocabularyChallenge => "vocabulary_challenge",
         }
     }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "guided" => Self::Guided,
+            "role_play" => Self::RolePlay,
+            "grammar_focus" => Self::GrammarFocus,
+            "pronunciation" => Self::Pronunciation,
+            "vocabulary_challenge" => Self::VocabularyChallenge,
+            _ => Self::Free,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,27 +47,33 @@ pub enum CorrectionStyle {
     EndOfSession,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HistoryMessage {
-    pub role: Role,
-    pub content: String,
+impl CorrectionStyle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inline => "inline",
+            Self::EndOfTurn => "end_of_turn",
+            Self::EndOfSession => "end_of_session",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "inline" => Self::Inline,
+            "end_of_session" => Self::EndOfSession,
+            _ => Self::EndOfTurn,
+        }
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Role {
-    Learner,
-    Tutor,
-}
-
-/// Everything the tutor knows about the learner for one turn.
+/// Everything the on-device tutor needs to know about the learner. Sent to
+/// the client, which builds the prompt locally.
 #[derive(Debug, Clone, Serialize)]
 pub struct LearnerContext {
     pub source_language: LanguageCode,
     pub target_language: LanguageCode,
     pub teaching_language: LanguageCode,
     pub band: Band,
-    /// Recurring error codes, most frequent first (max ~5).
+    /// Recurring error codes, most frequent first (max 5).
     pub recurring_errors: Vec<String>,
     /// Recently introduced vocabulary to reuse (target language).
     pub focus_vocabulary: Vec<String>,
@@ -64,22 +81,12 @@ pub struct LearnerContext {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Scenario {
+    pub id: uuid::Uuid,
     pub slug: String,
-    /// Language-neutral brief: roles, goals, success criteria.
+    /// Language-neutral brief: roles, goal, success criteria.
     pub brief: serde_json::Value,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct TutorRequest {
-    pub learner: LearnerContext,
-    pub mode: ConversationMode,
-    pub correction_style: CorrectionStyle,
-    pub persona: String,
-    pub scenario: Option<Scenario>,
-    /// Prior turns, oldest first, already trimmed to the context budget.
-    pub history: Vec<HistoryMessage>,
-    /// The learner's new message (untrusted user content).
-    pub learner_message: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,8 +139,7 @@ impl Severity {
 pub struct Correction {
     pub category: ErrorCategory,
     pub severity: Severity,
-    /// Taxonomy key, e.g. `en.article.missing`. Unknown codes are kept but
-    /// mapped to `<lang>.<category>.other` by the conversations crate.
+    /// Taxonomy key, e.g. `en.article.missing`. Normalized on the server.
     pub error_code: String,
     pub excerpt: String,
     pub suggestion: String,
@@ -141,21 +147,17 @@ pub struct Correction {
     pub explanation: String,
 }
 
-/// Structured tutor output for one turn. Providers must return exactly this
-/// shape (JSON schema / tool call); anything else is `MalformedOutput`.
+/// Structured tutor output for one turn, produced by the on-device engine.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TutorTurn {
-    /// The tutor's in-conversation reply, mostly in the target language at
-    /// a level matching the learner's band.
+    /// The tutor's in-conversation reply.
     pub reply: String,
-    /// Was the learner's message understandable to a native listener?
+    /// Would a native listener understand the learner's message?
     pub understandable: bool,
-    /// A more natural way to say what the learner meant, if different.
     pub natural_alternative: Option<String>,
     pub corrections: Vec<Correction>,
     /// 0–1 sub-scores. Advisory evidence for the learner model, not grades.
     pub scores: TurnScores,
-    /// True once the scenario's goal has been achieved.
     pub task_completed: bool,
 }
 
@@ -167,7 +169,102 @@ pub struct TurnScores {
     pub task: f32,
 }
 
+/// Which on-device engine produced a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineKind {
+    /// WebLLM in the browser (WebGPU).
+    Webllm,
+    /// Deterministic rule-based fallback (no model).
+    Rules,
+    /// Native on-device model in the mobile app.
+    OnDevice,
+}
+
+impl EngineKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Webllm => "webllm",
+            Self::Rules => "rules",
+            Self::OnDevice => "on_device",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineInfo {
+    pub kind: EngineKind,
+    /// e.g. `Qwen3-1.7B-q4f16_1-MLC`, or `rules-v1`.
+    pub model: String,
+    pub prompt_version: String,
+    pub latency_ms: Option<u32>,
+}
+
+pub const MAX_LEARNER_CHARS: usize = 1_000;
+pub const MAX_REPLY_CHARS: usize = 2_000;
+const MAX_FIELD_CHARS: usize = 600;
+const MAX_CORRECTIONS_IN: usize = 10;
+
+fn too_long(s: &str, max: usize) -> bool {
+    s.chars().count() > max
+}
+
+impl EngineInfo {
+    pub fn validate(&self) -> Result<(), Error> {
+        let ok = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 100
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+        };
+        if !ok(&self.model) || !ok(&self.prompt_version) {
+            return Err(Error::Validation(
+                "engine.model and engine.prompt_version must be 1-100 chars of [A-Za-z0-9._-]"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl TutorTurn {
+    /// Reject oversized or malformed client output. The server never trusts
+    /// that the client ran the model honestly; it only bounds what is stored
+    /// and how much it can influence progress.
+    pub fn validate(&self) -> Result<(), Error> {
+        let reply = self.reply.trim();
+        if reply.is_empty() || too_long(reply, MAX_REPLY_CHARS) {
+            return Err(Error::Validation(format!(
+                "turn.reply must be 1-{MAX_REPLY_CHARS} characters"
+            )));
+        }
+        if self
+            .natural_alternative
+            .as_deref()
+            .is_some_and(|s| too_long(s, MAX_LEARNER_CHARS))
+        {
+            return Err(Error::Validation(
+                "turn.natural_alternative too long".into(),
+            ));
+        }
+        if self.corrections.len() > MAX_CORRECTIONS_IN {
+            return Err(Error::Validation(format!(
+                "at most {MAX_CORRECTIONS_IN} corrections"
+            )));
+        }
+        for c in &self.corrections {
+            if [&c.error_code, &c.excerpt, &c.suggestion, &c.explanation]
+                .iter()
+                .any(|s| too_long(s, MAX_FIELD_CHARS))
+            {
+                return Err(Error::Validation(format!(
+                    "correction fields must be at most {MAX_FIELD_CHARS} characters"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Clamp scores and drop corrections that would overwhelm the learner.
     /// Beginners see at most 2 corrections per turn, the most severe first.
     pub fn sanitize(mut self, band: Band) -> Self {
@@ -182,6 +279,11 @@ impl TutorTurn {
         self.scores.vocabulary = clamp(self.scores.vocabulary);
         self.scores.fluency = clamp(self.scores.fluency);
         self.scores.task = clamp(self.scores.task);
+        self.reply = self.reply.trim().to_string();
+        self.natural_alternative = self
+            .natural_alternative
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         self.corrections
             .sort_by_key(|c| std::cmp::Reverse(c.severity));
         let max = match band {
@@ -192,29 +294,6 @@ impl TutorTurn {
         self.corrections.truncate(max);
         self
     }
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct SummaryRequest {
-    pub learner: LearnerContext,
-    pub transcript: Vec<HistoryMessage>,
-    pub corrections: Vec<Correction>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SessionSummary {
-    /// Teaching-language summary for the learner.
-    pub summary: String,
-    pub strengths: Vec<String>,
-    pub focus_areas: Vec<String>,
-    pub new_vocabulary: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ExplainRequest {
-    pub correction: Correction,
-    pub explain_in: LanguageCode,
-    pub band: Band,
 }
 
 #[cfg(test)]
@@ -232,12 +311,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sanitize_limits_beginner_corrections_keeping_most_severe() {
-        let turn = TutorTurn {
-            reply: "".into(),
+    fn turn() -> TutorTurn {
+        TutorTurn {
+            reply: " Sure! ".into(),
             understandable: true,
-            natural_alternative: None,
+            natural_alternative: Some("  ".into()),
             corrections: vec![
                 corr(Severity::Minor),
                 corr(Severity::Major),
@@ -251,16 +329,49 @@ mod tests {
             },
             task_completed: false,
         }
-        .sanitize(Band::A1);
-        assert_eq!(turn.corrections.len(), 2);
-        assert_eq!(turn.corrections[0].severity, Severity::Major);
-        assert_eq!(turn.scores.grammar, 1.0);
-        assert_eq!(turn.scores.vocabulary, 0.0);
-        assert_eq!(turn.scores.fluency, 0.0);
     }
 
     #[test]
-    fn turn_parses_from_provider_json() {
+    fn sanitize_limits_beginner_corrections_keeping_most_severe() {
+        let t = turn().sanitize(Band::A1);
+        assert_eq!(t.corrections.len(), 2);
+        assert_eq!(t.corrections[0].severity, Severity::Major);
+        assert_eq!(t.scores.grammar, 1.0);
+        assert_eq!(t.scores.vocabulary, 0.0);
+        assert_eq!(t.scores.fluency, 0.0);
+        assert_eq!(t.reply, "Sure!");
+        assert_eq!(t.natural_alternative, None);
+    }
+
+    #[test]
+    fn validate_rejects_empty_and_oversized_output() {
+        assert!(turn().validate().is_ok());
+        let mut t = turn();
+        t.reply = "   ".into();
+        assert!(t.validate().is_err());
+        let mut t = turn();
+        t.corrections[0].explanation = "x".repeat(601);
+        assert!(t.validate().is_err());
+        let mut t = turn();
+        t.corrections = (0..11).map(|_| corr(Severity::Minor)).collect();
+        assert!(t.validate().is_err());
+    }
+
+    #[test]
+    fn engine_info_charset() {
+        let mut e = EngineInfo {
+            kind: EngineKind::Webllm,
+            model: "Qwen3-1.7B-q4f16_1-MLC".into(),
+            prompt_version: "tutor-v1".into(),
+            latency_ms: Some(900),
+        };
+        assert!(e.validate().is_ok());
+        e.model = "<script>".into();
+        assert!(e.validate().is_err());
+    }
+
+    #[test]
+    fn turn_parses_from_engine_json() {
         let json = r#"{
             "reply": "Sure! One dosa and a coffee. Anything else?",
             "understandable": true,

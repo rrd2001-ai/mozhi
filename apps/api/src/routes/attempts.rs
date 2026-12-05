@@ -1,5 +1,5 @@
+use crate::extract::Json;
 use axum::extract::State;
-use axum::Json;
 use chrono::{DateTime, Utc};
 use mozhi_core::{Error, Skill};
 use mozhi_gamification::ledger::{self, Award};
@@ -47,6 +47,15 @@ pub async fn submit(
     let ex = mozhi_curriculum::lessons::exercise_for_grading(&state.db, req.exercise_id).await?;
     if ex.target_language != path.target_language {
         return Err(Error::NotFound("exercise").into());
+    }
+    if let Some(sid) = req.lesson_session_id {
+        let session = mozhi_learning::sessions::get_owned(&state.db, auth.id, sid).await?;
+        if session.learning_path_id != path.id || session.completed_at.is_some() {
+            return Err(Error::Validation(
+                "lesson_session_id must be an open session of this learning path".into(),
+            )
+            .into());
+        }
     }
     let (kind, skill, content) = (ex.kind, ex.skill, ex.content);
 

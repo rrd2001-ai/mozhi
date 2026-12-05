@@ -10,6 +10,11 @@ info:
     * Timestamps are RFC 3339 in UTC. Ids are UUIDs. Language codes are
       `en | hi | ta | te`.
     * Errors always use the `Error` schema; clients switch on `error.code`.
+    * The AI tutor runs on the learner's device (WebLLM in the browser,
+      an on-device runtime on mobile). The server never calls an AI provider:
+      clients fetch conversation context, run the model locally and submit a
+      structured turn (`POST /conversations/{id}/turns`).
+    * Auth endpoints allow 10 requests/min per IP; writes 120/min per IP.
     * Endpoints marked `x-status: planned` are part of the contract but not
       yet implemented (see docs/implementation-plan.md for their phase).
 
@@ -70,6 +75,7 @@ paths:
               schema: { $ref: "#/components/schemas/AuthResponse" }
         "409": { $ref: "#/components/responses/Conflict" }
         "422": { $ref: "#/components/responses/Validation" }
+        "429": { $ref: "#/components/responses/LimitExceeded" }
 
   /api/v1/auth/login:
     post:
@@ -292,8 +298,10 @@ paths:
       - $ref: "#/components/parameters/Id"
     get:
       tags: [lessons]
-      x-status: planned
-      summary: Course map for this path (levels, units, lessons with lock/progress state)
+      summary: Course map for this path (levels, units, lessons with lock state)
+      description: |
+        The first lesson is unlocked; each lesson unlocks when the previous one
+        is completed. Only lessons with published text are listed.
       responses:
         "200":
           description: OK
@@ -328,9 +336,9 @@ paths:
   /api/v1/lesson-sessions:
     post:
       tags: [lessons]
-      x-status: planned
       summary: Start a lesson session (groups attempts; completion awards lesson XP)
       requestBody:
+        required: true
         content:
           application/json:
             schema:
@@ -340,17 +348,31 @@ paths:
                 learning_path_id: { type: string, format: uuid }
                 lesson_id: { type: string, format: uuid }
       responses:
-        "201": { description: Created }
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LessonSession" }
+        "404": { $ref: "#/components/responses/NotFound" }
 
   /api/v1/lesson-sessions/{id}/complete:
     parameters:
       - $ref: "#/components/parameters/Id"
     post:
       tags: [lessons]
-      x-status: planned
-      summary: Complete a lesson session; updates lesson_progress, streak and XP
+      summary: Complete a lesson session; updates lesson progress, XP, daily activity and streak
+      description: |
+        Score = sum of the latest score per exercise in this session divided by
+        the number of exercises in the lesson (skipped exercises count as 0).
+        Idempotent: completing again returns the stored result with
+        `xp_awarded: 0` and `day: null`.
       responses:
-        "200": { description: OK }
+        "200":
+          description: Completed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LessonCompletion" }
+        "409": { $ref: "#/components/responses/Conflict" }
 
   /api/v1/attempts:
     post:
@@ -389,12 +411,17 @@ paths:
   /api/v1/scenarios:
     get:
       tags: [conversations]
-      x-status: planned
-      summary: Conversation scenarios suitable for a path's band
+      summary: Published scenarios suitable for a path's band, localized in its teaching language
       parameters:
         - { name: learning_path_id, in: query, required: true, schema: { type: string, format: uuid } }
       responses:
-        "200": { description: OK }
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/ScenarioSummary" }
 
   /api/v1/conversations:
     post:
@@ -420,83 +447,57 @@ paths:
       responses:
         "200": { description: OK }
 
-  /api/v1/conversations/{id}/messages:
+  /api/v1/conversations/{id}:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    get:
+      tags: [conversations]
+      summary: Conversation context for rendering and for building the on-device prompt
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ConversationContext" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/conversations/{id}/turns:
     parameters:
       - $ref: "#/components/parameters/Id"
     post:
       tags: [conversations]
-      summary: Send a learner message and receive the tutor's turn
-      description: Non-streaming transport; same semantics as the WebSocket.
+      summary: Submit one turn evaluated by the on-device tutor
+      description: |
+        The server validates and sanitizes the turn (at most 2 corrections for
+        A1-A2, 3 for B1-B2, 5 for C1-C2, most severe first; scores clamped to
+        0-1; unknown error codes become `<lang>.<category>.other`), stores it,
+        awards conversation XP (2+ words, daily cap) and applies the scores to
+        the learner model at low weight.
+
+        Idempotent on `client_turn_id`: a resubmission returns
+        `replayed: true`, `xp_awarded: 0`, `day: null`.
       requestBody:
         required: true
         content:
           application/json:
-            schema:
-              type: object
-              required: [text]
-              properties:
-                text: { type: string, minLength: 1, maxLength: 1000 }
+            schema: { $ref: "#/components/schemas/TurnRequest" }
       responses:
         "200":
-          description: Tutor turn
+          description: Stored
           content:
             application/json:
               schema: { $ref: "#/components/schemas/TurnResponse" }
         "409": { $ref: "#/components/responses/Conflict" }
-        "429": { $ref: "#/components/responses/LimitExceeded" }
-        "503": { $ref: "#/components/responses/Unavailable" }
+        "422": { $ref: "#/components/responses/Validation" }
 
   /api/v1/conversations/{id}/end:
     parameters:
       - $ref: "#/components/parameters/Id"
     post:
       tags: [conversations]
-      summary: End a session; a summary is generated asynchronously
+      summary: End a session
       responses:
         "204": { description: Ended }
-
-  /api/v1/conversations/{id}/explain:
-    parameters:
-      - $ref: "#/components/parameters/Id"
-    post:
-      tags: [conversations]
-      x-status: planned
-      summary: Re-explain a correction in a chosen language ("explain in Tamil")
-      requestBody:
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [message_id, language]
-              properties:
-                message_id: { type: string, format: uuid }
-                correction_index: { type: integer, minimum: 0, default: 0 }
-                language: { $ref: "#/components/schemas/LanguageCode" }
-      responses:
-        "200": { description: OK }
-
-  /api/v1/conversations/{id}/stream:
-    parameters:
-      - $ref: "#/components/parameters/Id"
-    get:
-      tags: [conversations]
-      security: []
-      summary: WebSocket transport for a conversation
-      description: |
-        Upgrade to WebSocket. Frames are JSON text messages.
-
-        1. Client must send `{"type":"auth","access_token":"..."}` within 10 s
-           (tokens are not accepted in the URL so they never reach logs).
-        2. Server replies `{"type":"ready"}`.
-        3. Client sends `{"type":"message","text":"..."}`; server replies
-           `{"type":"turn", ...TurnResponse}`.
-        4. Errors: `{"type":"error","code":"<Error.code>","message":"..."}`.
-        5. `{"type":"ping"}` → `{"type":"pong"}`.
-
-        Planned: `{"type":"delta","text":"..."}` frames for token streaming,
-        and binary audio frames for voice (Phase 4).
-      responses:
-        "101": { description: Switching protocols }
 
   # ------------------------------------------------------------- progress
   /api/v1/progress:
@@ -800,7 +801,74 @@ components:
 
     CourseMap:
       type: object
-      description: Planned (Phase 2).
+      required: [target_language, levels]
+      properties:
+        course_id: { type: [string, "null"], format: uuid }
+        target_language: { $ref: "#/components/schemas/LanguageCode" }
+        next_lesson_id: { type: [string, "null"], format: uuid, description: First unlocked, uncompleted lesson }
+        levels:
+          type: array
+          items:
+            type: object
+            required: [band, units]
+            properties:
+              band: { $ref: "#/components/schemas/Band" }
+              units:
+                type: array
+                items:
+                  type: object
+                  required: [id, title, communicative_goal, lessons]
+                  properties:
+                    id: { type: string, format: uuid }
+                    title: { type: string }
+                    communicative_goal: { type: string }
+                    lessons:
+                      type: array
+                      items: { $ref: "#/components/schemas/LessonNode" }
+
+    LessonNode:
+      type: object
+      required: [id, kind, title, estimated_minutes, state]
+      properties:
+        id: { type: string, format: uuid }
+        kind: { type: string, enum: [core, conversation, review, checkpoint] }
+        title: { type: string }
+        estimated_minutes: { type: integer }
+        state: { type: string, enum: [locked, unlocked, completed] }
+        best_score: { type: [number, "null"] }
+
+    LessonSession:
+      type: object
+      required: [id, learning_path_id, lesson_id, started_at]
+      properties:
+        id: { type: string, format: uuid }
+        learning_path_id: { type: string, format: uuid }
+        lesson_id: { type: string, format: uuid }
+        started_at: { type: string, format: date-time }
+        completed_at: { type: [string, "null"], format: date-time }
+        score: { type: [number, "null"] }
+
+    DayStatus:
+      type: object
+      description: Today's activity after this action (user's timezone).
+      required: [date, active_seconds, goal_seconds, goal_met, goal_just_met, current_streak]
+      properties:
+        date: { type: string, format: date }
+        active_seconds: { type: integer }
+        goal_seconds: { type: integer }
+        goal_met: { type: boolean }
+        goal_just_met: { type: boolean, description: True when this action met today's goal }
+        current_streak: { type: integer }
+
+    LessonCompletion:
+      type: object
+      required: [session, exercises_total, exercises_answered, xp_awarded]
+      properties:
+        session: { $ref: "#/components/schemas/LessonSession" }
+        exercises_total: { type: integer }
+        exercises_answered: { type: integer }
+        xp_awarded: { type: integer }
+        day: { oneOf: [{ $ref: "#/components/schemas/DayStatus" }, { type: "null" }] }
 
     ExerciseKind:
       type: string
@@ -820,6 +888,7 @@ components:
         hints: { type: array, items: { type: string } }
         prompt:
           type: object
+          additionalProperties: true
           description: |
             Kind-specific, answer keys removed. multiple_choice: {options[]};
             match_pairs: {left[], right[]} (client shuffles); reorder_words: {tokens[]}.
@@ -851,6 +920,7 @@ components:
         client_attempt_id: { type: string, format: uuid }
         response:
           type: object
+          additionalProperties: true
           description: |
             multiple_choice/listen_select: {choice_index}; translate_*/listen_type/fill_blank: {text};
             reorder_words: {tokens[]}; match_pairs: {pairs[[a,b]]}. Max 8 KiB.
@@ -892,15 +962,115 @@ components:
 
     ConversationSession:
       type: object
-      required: [id, learning_path_id, mode, status, teaching_language, started_at]
+      required: [id, learning_path_id, mode, correction_style, status, teaching_language, task_completed, started_at]
       properties:
         id: { type: string, format: uuid }
         learning_path_id: { type: string, format: uuid }
         mode: { $ref: "#/components/schemas/ConversationMode" }
+        correction_style: { type: string, enum: [inline, end_of_turn, end_of_session] }
         scenario_id: { type: [string, "null"], format: uuid }
         status: { type: string, enum: [active, completed, abandoned] }
         teaching_language: { $ref: "#/components/schemas/LanguageCode" }
+        task_completed: { type: boolean }
         started_at: { type: string, format: date-time }
+
+    ScenarioSummary:
+      type: object
+      required: [id, slug, mode, min_band, max_band, is_premium, title, description]
+      properties:
+        id: { type: string, format: uuid }
+        slug: { type: string }
+        mode: { $ref: "#/components/schemas/ConversationMode" }
+        domain: { type: [string, "null"] }
+        min_band: { $ref: "#/components/schemas/Band" }
+        max_band: { $ref: "#/components/schemas/Band" }
+        is_premium: { type: boolean }
+        title: { type: string }
+        description: { type: string }
+
+    LearnerContext:
+      type: object
+      required: [source_language, target_language, teaching_language, band, recurring_errors, focus_vocabulary]
+      properties:
+        source_language: { $ref: "#/components/schemas/LanguageCode" }
+        target_language: { $ref: "#/components/schemas/LanguageCode" }
+        teaching_language: { $ref: "#/components/schemas/LanguageCode" }
+        band: { $ref: "#/components/schemas/Band" }
+        recurring_errors: { type: array, items: { type: string } }
+        focus_vocabulary: { type: array, items: { type: string } }
+
+    Scenario:
+      type: object
+      required: [id, slug, brief]
+      properties:
+        id: { type: string, format: uuid }
+        slug: { type: string }
+        brief:
+          type: object
+          description: Language-neutral brief, e.g. {tutor_role, learner_role, goal, required_concepts}
+          additionalProperties: true
+        title: { type: [string, "null"] }
+        description: { type: [string, "null"] }
+
+    MessageView:
+      type: object
+      required: [id, seq, role, content, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        seq: { type: integer }
+        role: { type: string, enum: [learner, tutor] }
+        content: { type: string }
+        created_at: { type: string, format: date-time }
+        feedback:
+          oneOf:
+            - type: "null"
+            - type: object
+              properties:
+                understandable: { type: boolean }
+                natural_alternative: { type: [string, "null"] }
+                explanation: { type: [string, "null"] }
+                scores: { $ref: "#/components/schemas/TurnScores" }
+                corrections:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      category: { type: string }
+                      severity: { type: string }
+                      error_code: { type: string }
+                      excerpt: { type: [string, "null"] }
+                      suggestion: { type: [string, "null"] }
+
+    ConversationContext:
+      type: object
+      required: [session, persona, learner, messages]
+      properties:
+        session: { $ref: "#/components/schemas/ConversationSession" }
+        persona: { type: string }
+        learner: { $ref: "#/components/schemas/LearnerContext" }
+        scenario: { oneOf: [{ $ref: "#/components/schemas/Scenario" }, { type: "null" }] }
+        messages:
+          type: array
+          description: Most recent 20 messages, oldest first
+          items: { $ref: "#/components/schemas/MessageView" }
+
+    EngineInfo:
+      type: object
+      required: [kind, model, prompt_version]
+      properties:
+        kind: { type: string, enum: [webllm, rules, on_device] }
+        model: { type: string, pattern: "^[A-Za-z0-9._-]{1,100}$", example: Qwen3-1.7B-q4f16_1-MLC }
+        prompt_version: { type: string, pattern: "^[A-Za-z0-9._-]{1,100}$", example: tutor-v1 }
+        latency_ms: { type: [integer, "null"], minimum: 0 }
+
+    TurnRequest:
+      type: object
+      required: [client_turn_id, learner_text, turn, engine]
+      properties:
+        client_turn_id: { type: string, format: uuid }
+        learner_text: { type: string, minLength: 1, maxLength: 1000 }
+        turn: { $ref: "#/components/schemas/TutorTurn" }
+        engine: { $ref: "#/components/schemas/EngineInfo" }
 
     Correction:
       type: object
@@ -920,73 +1090,24 @@ components:
       type: object
       required: [reply, understandable, corrections, scores, task_completed]
       properties:
-        reply: { type: string }
+        reply: { type: string, minLength: 1, maxLength: 2000 }
         understandable:
           type: boolean
           description: Would a native listener understand the learner? (communication over perfection)
         natural_alternative: { type: [string, "null"] }
         corrections:
           type: array
-          description: Most severe first; at most 2 (A1-A2), 3 (B1-B2), 5 (C1-C2)
+          description: Up to 10 accepted; the stored turn keeps the most severe 2 (A1-A2), 3 (B1-B2) or 5 (C1-C2)
+          maxItems: 10
           items: { $ref: "#/components/schemas/Correction" }
-        scores:
-          type: object
-          description: Advisory 0-1 evidence for the learner model; not grades
-          properties:
-            grammar: { type: number }
-            vocabulary: { type: number }
-            fluency: { type: number }
-            task: { type: number }
+        scores: { $ref: "#/components/schemas/TurnScores" }
         task_completed: { type: boolean }
 
-    TurnResponse:
+    TurnScores:
       type: object
-      required: [learner_message_id, tutor_message_id, turn, xp_awarded]
+      description: Advisory 0-1 evidence for the learner model; not grades
+      required: [grammar, vocabulary, fluency, task]
       properties:
-        learner_message_id: { type: string, format: uuid }
-        tutor_message_id: { type: string, format: uuid }
-        turn: { $ref: "#/components/schemas/TutorTurn" }
-        xp_awarded: { type: integer }
-
-    SkillMastery:
-      type: object
-      required: [skill, mastery, confidence, evidence_count]
-      properties:
-        skill: { $ref: "#/components/schemas/Skill" }
-        mastery: { type: number, minimum: 0, maximum: 1 }
-        confidence: { type: number, minimum: 0, maximum: 1 }
-        evidence_count: { type: integer }
-
-    Recommendation:
-      type: object
-      required: [activity, reason]
-      properties:
-        activity:
-          type: string
-          enum: [vocabulary_review, grammar_lesson, guided_conversation,
-                 listening_practice, continue_path, advance_band]
-        reason: { type: string, description: Human-readable explanation of the rule that fired }
-        error_code: { type: string, description: For grammar_lesson }
-        to: { $ref: "#/components/schemas/Band" }
-
-    XpSummary:
-      type: object
-      required: [total_xp, today_xp, current_streak, longest_streak]
-      properties:
-        total_xp: { type: integer }
-        today_xp: { type: integer }
-        current_streak: { type: integer }
-        longest_streak: { type: integer }
-
-    ProgressResponse:
-      type: object
-      required: [learning_path, skills, due_reviews, lessons_completed, recommendation, xp]
-      properties:
-        learning_path: { $ref: "#/components/schemas/LearningPath" }
-        skills:
-          type: array
-          items: { $ref: "#/components/schemas/SkillMastery" }
-        due_reviews: { type: integer }
-        lessons_completed: { type: integer }
-        recommendation: { $ref: "#/components/schemas/Recommendation" }
-        xp: { $ref: "#/components/schemas/XpSummary" }
+        grammar: { type: number }
+        vocabulary: { type: number }
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 

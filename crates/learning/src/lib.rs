@@ -2,6 +2,7 @@
 //! system is keyed by `learning_path_id`, so directions never share progress.
 
 pub mod attempts;
+pub mod sessions;
 
 use chrono::{DateTime, Utc};
 use mozhi_core::{Band, Direction, Error, LanguageCode};

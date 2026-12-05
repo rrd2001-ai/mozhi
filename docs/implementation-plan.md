@@ -4,7 +4,7 @@ This plan turns the PRD into buildable work. It is organised by phase, then by
 crate. Each item names the crate that owns it, the tables it touches, and what
 "done" means. Status markers:
 
-- **✅ Done**: implemented in this repository and covered by tests or the smoke test.
+- **✅ Done**: implemented in this repository and covered by unit or integration tests.
 - **🟡 Partial**: interface or core logic exists; integration work remains.
 - **⬜ Todo**: not started.
 
@@ -55,13 +55,13 @@ speech, assessment, notifications, analytics ─► core   (consumed in later ph
 | 1.12 | Request id, tracing (JSON in prod), CORS allow-list, 1 MiB body limit, 30 s timeout, graceful shutdown | `apps/api` | — | ✅ |
 | 1.13 | `/health`, `/ready` (DB only; AI is not a readiness dependency) | `apps/api` | — | ✅ |
 | 1.14 | PostgreSQL job queue worker (`SKIP LOCKED`, backoff, dead-letter) | `apps/worker` | `jobs` | ✅ |
-| 1.15 | Rate limiting: per-IP on `/auth/*` (5/min login), per-user on writes. Redis token bucket via `tower` layer | `apps/api` (+ `redis`) | — | ⬜ |
+| 1.15 | Rate limiting: in-memory fixed window per IP: `/auth/*` 10/min, writes 120/min; `TRUST_PROXY` for `X-Forwarded-For`. Move to Redis when running more than one API instance | `apps/api::rate_limit` | — | ✅ (in-memory) |
 | 1.16 | Google / Apple sign-in (verify ID token against provider JWKS) | `auth`, `users` | `oauth_identities` | ⬜ |
 | 1.17 | `PATCH /me` preferences; email verification flow | `users` | `user_preferences`, `users` | ⬜ |
 | 1.18 | Serve `docs/api/openapi.yaml` at `/api/v1/openapi.yaml`; CI test asserting every implemented route appears in it. Later, optionally generate from `utoipa` annotations | `apps/api`, CI | — | ⬜ |
-| 1.19 | Integration-test harness: `sqlx::test` per-test databases; port `scripts/smoke.sh` to Rust tests | `tests/` | — | ⬜ |
-| 1.20 | Flutter app shell: auth, onboarding (familiar → target language from `/languages`), token storage in secure storage, refresh interceptor | `mobile/` | — | ⬜ |
-| 1.21 | Next.js shell: same flows; refresh token in `HttpOnly` cookie via a BFF route, never in JS | `web/` | — | ⬜ |
+| 1.19 | Integration tests: `sqlx::test` per-test databases, full journeys in `apps/api/tests/journey.rs` (`--features db-tests`); replaced `scripts/smoke.sh` | `apps/api/tests` | — | ✅ |
+| 1.20 | Flutter app: port of the web client following [client-architecture.md](client-architecture.md) (same VMs, ARB strings from the i18n table, native on-device tutor engine) | `mobile/` | — | ⬜ (after web) |
+| 1.21 | Next.js client: static export; framework-free `core/` (API client, session, VMs, tutor) + React screens: welcome, onboarding, home, course, lesson player, practice, chat, progress, profile. Remaining: refresh token in an `HttpOnly` cookie (now localStorage), offline attempt queue, placement UI | `web/` | — | 🟡 |
 | 1.22 | CI: `fmt`, `clippy -D warnings`, tests with Postgres service, `cargo audit`, build container | CI | — | ⬜ |
 
 **Exit criteria:** a user can register on mobile or web, choose any of the 12
@@ -78,8 +78,8 @@ directions, switch between paths, and see the same state on both clients.
 | 2.3 | Attempts: idempotent on `client_attempt_id`, client clock clamped, server-side grading authoritative, exercise must belong to path's target course | `learning::attempts`, `api` | `learning_attempts` | ✅ |
 | 2.4 | XP ledger (idempotency key, daily roll-up in user's timezone) | `gamification::ledger` | `xp_transactions`, `daily_activity` | ✅ |
 | 2.5 | Skill mastery update per attempt (evidence-weighted EWMA) | `adaptation::mastery`, `learning` | `skill_mastery` | ✅ |
-| 2.6 | Lesson sessions: start / complete → `lesson_progress`, lesson XP, unlock next lesson | `learning` | `lesson_sessions`, `lesson_progress` | ⬜ |
-| 2.7 | Course map endpoint with lock state | `curriculum` | `courses` … `lessons`, `lesson_progress` | ⬜ |
+| 2.6 | Lesson sessions: start / complete → `lesson_progress` (best score kept), lesson XP, activity minutes, next lesson unlocks | `learning::sessions` | `lesson_sessions`, `lesson_progress` | ✅ |
+| 2.7 | Course map endpoint with lock state (first lesson open; each next unlocks on completion; only lessons published in the teaching language) | `curriculum::course_map` | `courses` … `lessons`, `lesson_progress` | ✅ |
 | 2.8 | Exercise content schema validation per kind (serde enums), enforced on publish | `curriculum` | `exercises` | ⬜ |
 | 2.9 | Write mistakes from wrong attempts to `learner_errors` with taxonomy codes from exercise metadata | `learning` | `learner_errors`, `learner_error_patterns` | ⬜ |
 | 2.10 | Placement test: staircase item selection + per-skill scoring → `proficiency_profiles`, sets path band | `assessment` (logic ✅), `api` | `assessments`, `assessment_items`, `assessment_responses`, `assessment_skill_results` | 🟡 |
@@ -96,21 +96,21 @@ progress persists and syncs; placement sets a starting band.
 
 | # | Item | Crate | Tables | Status |
 |---|------|-------|--------|--------|
-| 3.1 | `LanguageModel` trait; structured `TutorTurn` with categories, severity, taxonomy codes; `sanitize` limits corrections by band | `ai_tutor` | — | ✅ |
-| 3.2 | Versioned system prompt: band-based immersion ratio, explanations in teaching language, learner text never interpolated, injection guard | `ai_tutor::prompt` | — | ✅ |
-| 3.3 | Deterministic `MockTutor` for tests/offline dev | `ai_tutor::mock` | — | ✅ |
-| 3.4 | Turn orchestration: ownership, plan quota, persist learner message first, history window, persist reply + feedback + errors + patterns, usage metering | `conversations` | `conversation_*`, `message_feedback`, `learner_errors`, `learner_error_patterns`, `ai_usage_events` | ✅ |
-| 3.5 | REST + WebSocket transports (first-frame auth) | `api::routes::conversations` | — | ✅ (WS not yet integration-tested) |
-| 3.6 | Conversation XP (≥ 2 words, daily cap; mistakes never cost XP) and advisory skill updates (weight 0.5) | `gamification`, `api` | `xp_transactions`, `skill_mastery` | ✅ |
-| 3.7 | Hosted provider adapter(s): JSON-schema / tool-call output, timeout, retry with jitter on 429/5xx, circuit breaker; fall back to secondary provider, then to "AI unavailable" while lessons keep working | `ai_tutor::providers::*` | — | ⬜ |
-| 3.8 | Local adapter (Ollama / OpenAI-compatible endpoint) for development and cost control | `ai_tutor::providers` | — | ⬜ |
-| 3.9 | Token-level streaming over WebSocket (`delta` frames), structured evaluation sent after the reply completes | `ai_tutor`, `api` | — | ⬜ |
-| 3.10 | Session summary job (`LanguageModel::summarize`) | `apps/worker` | `conversation_sessions.summary` | 🟡 (job stub) |
-| 3.11 | "Explain in my language" endpoint | `ai_tutor`, `api` | `message_feedback` | ⬜ |
-| 3.12 | Scenario catalogue endpoint filtered by band; premium gating via `plan_entitlements` | `conversations` | `conversation_scenarios*` | ⬜ |
+| 3.1 | Tutor contract: structured `TutorTurn` with categories, severity, taxonomy codes; `validate` + `sanitize` (corrections capped by band). No `LanguageModel` trait: the server never calls a model | `ai_tutor` | — | ✅ |
+| 3.2 | Versioned prompt (`tutor-web-v1`): band-based immersion ratio, explanations in teaching language, learner text delimited, injection guard. Lives in the client | `web/src/core/tutor/prompt.ts` | — | ✅ |
+| 3.3 | Deterministic rules tutor (no model) as the always-available fallback | `web/src/core/tutor/rules_engine.ts` | — | ✅ |
+| 3.4 | Turn recording: client posts a generated turn with `client_turn_id`; server validates, sanitizes, stores both messages, feedback, errors, patterns, usage (engine kind/model) in one transaction; replay-safe | `conversations` | `conversation_*`, `message_feedback`, `learner_errors`, `learner_error_patterns`, `ai_usage_events` | ✅ |
+| 3.5 | REST transport: `GET /conversations/{id}` (context for the prompt), `POST /conversations/{id}/turns`. WebSocket removed: streaming is local | `api::routes::conversations` | — | ✅ |
+| 3.6 | Conversation XP (≥ 2 words, daily cap; mistakes never cost XP), activity seconds, advisory skill updates (weight 0.25 for client evaluations) | `gamification`, `api` | `xp_transactions`, `skill_mastery`, `daily_activity` | ✅ |
+| 3.7 | On-device engine (web): WebLLM on WebGPU in a worker, JSON-schema constrained output, streamed reply, model choice (Qwen3 1.7B default, Gemma 4 E2B, Qwen3 0.6B), cached download, rules fallback. Not yet tested on real GPUs | `web/src/core/tutor/web` | — | 🟡 |
+| 3.8 | On-device engine (Flutter): native runtime (MediaPipe LLM Inference or llama.cpp binding) implementing the same `TutorEngine` | `mobile/` | — | ⬜ |
+| 3.9 | Streaming: local token streaming with the reply extracted from partial JSON (`partialReply`) | `web/src/core/tutor` | — | ✅ |
+| 3.10 | Session summary: generate on the client at session end and post it (server stores, never generates) | client, `conversations` | `conversation_sessions.summary` | ⬜ |
+| 3.11 | "Explain in my language": local model call over a stored correction; no endpoint needed | client | — | ⬜ |
+| 3.12 | Scenario catalogue endpoint filtered by band (premium gating still to do) | `conversations` | `conversation_scenarios*` | ✅ (no gating) |
 | 3.13 | Error-taxonomy registry per target language (seeded table + validation) | `curriculum` | new `error_taxonomy` table | ⬜ |
-| 3.14 | Evaluation harness: golden set of learner utterances per direction with expected categories; run on every prompt or model change; track precision of corrections | `ai_tutor/evals` | — | ⬜ |
-| 3.15 | Atomic quota (Redis `INCR` with TTL) instead of count query | `conversations` | — | ⬜ |
+| 3.14 | Evaluation harness: golden learner utterances per direction with expected categories; run each on-device model in a headless WebGPU browser on every prompt or model change; track correction precision per language | `web/evals` | — | ⬜ |
+| 3.15 | Atomic quota (Redis `INCR` with TTL) instead of count query. Less urgent now that inference costs the server nothing | `conversations` | — | ⬜ |
 | 3.16 | Conversation retention job (honour `conversation_retention_days`) | `apps/worker` | `conversation_*` | ⬜ |
 
 **Exit criteria:** contextual conversations in all four target languages, with
@@ -149,7 +149,7 @@ explained in the teaching language; lessons unaffected by provider outages.
 | # | Item | Crate | Status |
 |---|------|-------|--------|
 | 6.1 | XP rules, streak maths with freezes (pure, tested) | `gamification` | ✅ |
-| 6.2 | Daily goal tracking (active minutes) → `goal_met` → streak update | `gamification`, `learning` | ⬜ |
+| 6.2 | Daily goal tracking (active seconds: lesson minutes, 45 s per turn) → `goal_met` → streak update, in the user's timezone | `gamification::activity` | ✅ |
 | 6.3 | Achievements engine (criteria JSON evaluated on events) | `gamification` | ⬜ |
 | 6.4 | Weekly leagues: cohort assignment (Monday IST), promotion/demotion job | `gamification`, worker | ⬜ |
 | 6.5 | Daily quests | `gamification` | ⬜ |
@@ -169,21 +169,25 @@ explained in the teaching language; lessons unaffected by provider outages.
 | 1. Register | ✅ | `POST /auth/register` |
 | 2. Select familiar language | ✅ | `familiar_language` on register; `source` of path |
 | 3. Select target language | ✅ | `POST /learning-paths` |
-| 4. Proficiency assessment | 🟡 scoring logic only | 2.10 |
-| 5. Personalised learning path | 🟡 path + recommendation; course map pending | 2.7, 5.1 |
-| 6. Start a lesson | ✅ lesson view + attempts; sessions pending | 2.2, 2.3, 2.6 |
-| 7. Practise with AI tutor | ✅ with mock; real provider pending | 3.4, 3.7 |
+| 4. Proficiency assessment | 🟡 scoring logic only; no endpoint or UI | 2.10 |
+| 5. Personalised learning path | ✅ path, recommendation, course map (web) | 2.7, 5.1 |
+| 6. Start a lesson | ✅ sessions, attempts, completion (web lesson player) | 2.2, 2.3, 2.6 |
+| 7. Practise with AI tutor | ✅ on-device (WebLLM) or rules tutor; GPU path untested | 3.4, 3.7 |
 | 8. Explanations & corrections | ✅ structured, teaching language | 3.1, 3.2 |
 | 9. Earn XP | ✅ | 2.4, 3.6 |
-| 10. Progress on mobile + web | ✅ API; clients pending | `GET /progress`, 1.20, 1.21 |
+| 10. Progress on mobile + web | ✅ API + web; Flutter pending | `GET /progress`, 1.20, 1.21 |
 
-The backend half of steps 1–3 and 6–10 is verified end to end by
-`scripts/smoke.sh` against a real PostgreSQL database.
+The backend half of steps 1–3 and 5–10 is verified by `apps/api/tests/journey.rs`
+against real PostgreSQL databases.
 
 ## Recommended next sprint
 
-1. 1.19 integration tests (lock in what exists before it grows).
-2. 3.7 first hosted provider adapter + 3.14 eval set. This is the product's differentiator.
-3. 2.6 / 2.7 lesson sessions and course map, which together with 2.10 placement complete Milestone 1 on the backend.
-4. 1.15 rate limiting before any public exposure.
-5. 1.20 / 1.21 client shells against the OpenAPI contract.
+Done in the previous sprint: 1.19, 1.15, 2.6, 2.7, 6.2, the on-device tutor
+redesign (3.x) and most of the web client (1.21).
+
+1. Try the WebLLM path on real hardware (desktop Chrome, a mid-range Android
+   phone in Chrome) and record load time, tokens/s and JSON validity.
+2. 3.14 evaluation set per direction, starting with ta → en and en → ta.
+3. 2.10 placement endpoint + web UI.
+4. 1.21 hardening: refresh token in an `HttpOnly` cookie, offline attempt queue.
+5. 1.20 Flutter app, ported from `web/src/core` per docs/client-architecture.md.

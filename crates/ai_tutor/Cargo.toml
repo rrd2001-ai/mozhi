@@ -1,6 +1,6 @@
 [package]
 name = "mozhi-ai-tutor"
-description = "Provider-independent AI interfaces, prompt building and structured tutor output."
+description = "Tutor contract shared with on-device engines: structured turns, validation, sanitizing."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,10 +9,6 @@ publish.workspace = true
 
 [dependencies]
 mozhi-core.workspace = true
-async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
-
-[dev-dependencies]
-tokio.workspace = true
+uuid.workspace = true
